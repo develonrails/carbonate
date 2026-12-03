@@ -108,17 +108,27 @@ To build it yourself, see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 ## First run
 
-Open Carbonate, sign in to Proton once, and press Start. The window shows the
-address and the bridge password to give your calendar app. Turning on **Start
-at login** asks your system for permission to run in the background, so the
-bridge is already there the next time your apps look for it — you can withdraw
-that later in your system's background app settings.
+Open Carbonate and press **Connect** next to **Calendar & Contacts**. Your
+browser opens Proton's own sign-in page; sign in there — with whatever second
+factor, security key or verification your account asks for — and Carbonate
+picks up the connection and starts serving. It never sees your Proton
+password. **Bridge settings** shows the address and the bridge password to give
+your calendar app. Turning on **Start at login** asks your system for
+permission to run in the background, so the bridge is already there the next
+time your apps look for it — you can withdraw that later in your system's
+background app settings.
 
-Signing in is the one step that cannot be automated: Proton asks for your
-password, possibly a second factor, and occasionally a human-verification
-challenge. Everything after it runs unattended.
+> [!NOTE]
+> Proton only gives calendar access to apps like this one on a **paid Proton
+> Mail plan**. On a free account the sign-in succeeds, and Carbonate then says
+> Proton refused it. Accounts connected before Proton made this change keep
+> working.
 
-The same thing from a terminal:
+**Drive** has its own Connect button. In this version it only connects —
+serving your files to GNOME Files is the next step, see
+[docs/FILES-PLAN.md](docs/FILES-PLAN.md).
+
+The same thing from a terminal, which still signs in with your password:
 
 ```sh
 carbonate auth <username>   # log in to Proton, store an encrypted session
