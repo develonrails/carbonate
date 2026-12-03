@@ -26,6 +26,9 @@ type bridge struct {
 	sess     *session.Session
 	conn     *proton.Conn
 
+	// driveSess is the separate Proton Drive session. See session.DrivePath.
+	driveSess *session.Session
+
 	cancel context.CancelFunc
 	done   chan struct{}
 	email  string
@@ -49,114 +52,233 @@ func (b *bridge) sessionPath() string {
 	return b.path
 }
 
+// hasSession reports whether anything is stored to unlock.
 func (b *bridge) hasSession() bool {
+	return b.has(proton.CalendarContacts) || b.has(proton.Drive)
+}
+
+// connected reports whether the calendar session is live.
+func (b *bridge) connected() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.conn != nil
+}
+
+// connectService signs in to one Proton service through the browser and
+// stores the session. onURL receives the sign-in address as soon as there is
+// one, to be opened; the call then waits for the person to finish there.
+//
+// The first connection also makes the bridge password, which every later one
+// shares: a calendar app is given one password, whichever services are on.
+// fresh reports that it was just made, so the window can show and remember it.
+func (b *bridge) connectService(ctx context.Context, service proton.Service, onURL func(string)) (fresh bool, err error) {
+	if b.path == "" {
+		return false, errors.New("no configuration directory to store the session in")
+	}
+
+	fork, err := proton.BeginFork(ctx, service)
+	if err != nil {
+		return false, err
+	}
+
+	onURL(fork.URL)
+
+	sess, err := fork.Wait(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	b.mu.Lock()
+	password := b.password
+	b.mu.Unlock()
+
+	if password == "" {
+		if password, err = session.NewBridgePassword(); err != nil {
+			return false, err
+		}
+
+		fresh = true
+	}
+
+	path := b.pathFor(service)
+
+	// A session this replaces would otherwise stay in the account's list of
+	// signed-in devices until Proton expires it.
+	if old, err := session.Load(path, password); err == nil {
+		_ = proton.SignOut(ctx, old)
+	}
+
+	if err := session.Save(path, password, sess); err != nil {
+		return false, err
+	}
+
+	b.mu.Lock()
+	b.password = password
+
+	if service == proton.Drive {
+		b.driveSess = sess
+	} else {
+		b.sess = sess
+	}
+	b.mu.Unlock()
+
+	if service == proton.Drive {
+		return fresh, nil
+	}
+
+	return fresh, b.connect(ctx)
+}
+
+// pathFor is where a service's session is kept.
+func (b *bridge) pathFor(service proton.Service) string {
+	if service == proton.Drive {
+		return session.DrivePath(b.path)
+	}
+
+	return b.path
+}
+
+// has reports whether a service has a stored session, working or not.
+func (b *bridge) has(service proton.Service) bool {
 	if b.path == "" {
 		return false
 	}
 
-	_, err := os.Stat(b.path)
+	_, err := os.Stat(b.pathFor(service))
 
 	return err == nil
 }
 
-// guiPrompter answers the interactive parts of login from values the window
-// already collected, rather than from a terminal.
-//
-// Login only asks for a mailbox password on a two-password account, where the
-// key that unlocks your data is separate from the one that proves who you
-// are. Most accounts use one password for both.
-type guiPrompter struct {
-	mailbox      []byte
-	twoFactor    string
-	verification string
+// open decrypts whichever sessions are stored. It reaches nothing over the
+// network, so its only failure that matters is a wrong bridge password.
+func (b *bridge) open(bridgePassword string) error {
+	var mail, drive *session.Session
 
-	// onVerify is called with Proton's message when a challenge is needed,
-	// so the window can show the URL rather than swallow it.
-	onVerify func(message string)
-}
-
-func (p guiPrompter) Password(string) ([]byte, error) {
-	if len(p.mailbox) == 0 {
-		return nil, errors.New("this account keeps its mailbox password separate; fill in the mailbox password field")
-	}
-
-	return p.mailbox, nil
-}
-
-func (p guiPrompter) Line(string) (string, error) {
-	if p.twoFactor == "" {
-		return "", errors.New("this account needs a two-factor code")
-	}
-
-	return p.twoFactor, nil
-}
-
-// Verify hands back a token already in the window, and otherwise shows what
-// Proton is asking for so the person can fetch one.
-func (p guiPrompter) Verify(message string) (string, error) {
-	if p.verification == "" {
-		if p.onVerify != nil {
-			p.onVerify(message)
+	for _, service := range []proton.Service{proton.CalendarContacts, proton.Drive} {
+		if !b.has(service) {
+			continue
 		}
 
-		return "", errors.New("open the link above, solve the challenge, and paste the token into the verification field")
-	}
+		sess, err := session.Load(b.pathFor(service), bridgePassword)
+		if err != nil {
+			return err
+		}
 
-	return p.verification, nil
-}
-
-// login signs in to Proton and stores the session, returning the bridge
-// password the user must give to their apps.
-func (b *bridge) login(ctx context.Context, username string, password []byte, twoFactor, mailboxPassword, verification string, onVerify func(string)) (string, error) {
-	if b.path == "" {
-		return "", errors.New("no configuration directory to store the session in")
-	}
-
-	// An empty field means the account is not in two-password mode, so the
-	// login password is also the one that unlocks the keys.
-	mailbox := []byte(mailboxPassword)
-	if len(mailbox) == 0 {
-		mailbox = password
-	}
-
-	sess, err := proton.Login(ctx, username, password, guiPrompter{
-		mailbox:      mailbox,
-		twoFactor:    twoFactor,
-		verification: verification,
-		onVerify:     onVerify,
-	})
-	if err != nil {
-		return "", err
-	}
-
-	bridgePassword, err := session.NewBridgePassword()
-	if err != nil {
-		return "", err
-	}
-
-	if err := session.Save(b.path, bridgePassword, sess); err != nil {
-		return "", err
+		if service == proton.Drive {
+			drive = sess
+		} else {
+			mail = sess
+		}
 	}
 
 	b.mu.Lock()
-	b.sess, b.password = sess, bridgePassword
+	b.sess, b.driveSess, b.password = mail, drive, bridgePassword
 	b.mu.Unlock()
 
-	return bridgePassword, b.connect(ctx)
+	return nil
 }
 
-// unlock opens the stored session with an existing bridge password.
-func (b *bridge) unlock(ctx context.Context, bridgePassword string) error {
-	sess, err := session.Load(b.path, bridgePassword)
+// checkDrive confirms the Drive session still works. Nothing uses it yet
+// beyond showing whether it is connected; resuming it refreshes the token,
+// which is stored as it rotates.
+func (b *bridge) checkDrive(ctx context.Context) error {
+	b.mu.Lock()
+	sess, password := b.driveSess, b.password
+	b.mu.Unlock()
+
+	if sess == nil {
+		return nil
+	}
+
+	conn, err := proton.Resume(ctx, session.NewFile(session.DrivePath(b.path), password, sess))
 	if err != nil {
 		return err
 	}
 
+	conn.Close()
+
+	return nil
+}
+
+// disconnect signs a service out at Proton and forgets it here. With
+// nothing left, the bridge password goes too: the next connection starts
+// afresh, and no app is still holding a password for a session that exists.
+func (b *bridge) disconnect(ctx context.Context, service proton.Service) error {
+	if service == proton.CalendarContacts {
+		b.stop()
+	}
+
 	b.mu.Lock()
-	b.sess, b.password = sess, bridgePassword
+	sess := b.sess
+	if service == proton.Drive {
+		sess = b.driveSess
+		b.driveSess = nil
+	} else {
+		if b.conn != nil {
+			b.conn.Close()
+		}
+
+		b.sess, b.conn, b.email = nil, nil, ""
+	}
 	b.mu.Unlock()
 
-	return b.connect(ctx)
+	// Signing out is a courtesy to the account's session list. A session
+	// Proton already ended cannot be signed out, and is no reason to keep
+	// it here.
+	if sess != nil {
+		_ = proton.SignOut(ctx, sess)
+	}
+
+	if err := os.Remove(b.pathFor(service)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if !b.has(proton.CalendarContacts) && !b.has(proton.Drive) {
+		_ = session.Forget(b.path)
+
+		b.mu.Lock()
+		b.password = ""
+		b.mu.Unlock()
+	}
+
+	return nil
+}
+
+// forgetAll drops every stored session without asking Proton, for the person
+// who has lost the bridge password and so cannot open them to sign out.
+func (b *bridge) forgetAll() {
+	b.stop()
+
+	for _, service := range []proton.Service{proton.CalendarContacts, proton.Drive} {
+		_ = os.Remove(b.pathFor(service))
+	}
+
+	_ = session.Forget(b.path)
+
+	b.mu.Lock()
+	b.sess, b.driveSess, b.conn, b.email, b.password = nil, nil, nil, "", ""
+	b.mu.Unlock()
+}
+
+// driveAccount is the address the Drive session belongs to.
+func (b *bridge) driveAccount() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.driveSess == nil {
+		return ""
+	}
+
+	return b.driveSess.Username
+}
+
+// currentPassword is the bridge password, once there is one.
+func (b *bridge) currentPassword() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.password
 }
 
 // connect resumes the Proton session, storing rotated tokens as it goes.
@@ -164,6 +286,10 @@ func (b *bridge) connect(ctx context.Context) error {
 	b.mu.Lock()
 	sess, password := b.sess, b.password
 	b.mu.Unlock()
+
+	if sess == nil {
+		return nil
+	}
 
 	conn, err := proton.Resume(ctx, session.NewFile(b.path, password, sess))
 	if err != nil {
