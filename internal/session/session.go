@@ -46,6 +46,12 @@ type Session struct {
 	// loses, and losing it stopped the bridge dead while every other request
 	// still worked.
 	SaltedKeyPassword []byte
+
+	// AppVersion is what the session identifies as to Proton. A session
+	// belongs to the client it was created for, so it has to keep refreshing
+	// under that same name. Empty means a session from before this field,
+	// all of which signed in as linux-mail.
+	AppVersion string `json:",omitempty"`
 }
 
 // scrypt parameters. N is the cost; raising it slows a brute-force attack on
@@ -83,6 +89,15 @@ func DefaultPath() (string, error) {
 	}
 
 	return filepath.Join(dir, "auth.json"), nil
+}
+
+// DrivePath is where the Proton Drive session lives, beside the main one.
+//
+// Drive is a separate session because Proton will not give one third-party
+// session both: the session that may read calendars has no Drive scope, and
+// the one that may read Drive has no calendar scope.
+func DrivePath(sessionPath string) string {
+	return filepath.Join(filepath.Dir(sessionPath), "drive.json")
 }
 
 // NewBridgePassword returns a fresh random password for encrypting the session.
