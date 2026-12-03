@@ -28,7 +28,10 @@ import (
 	"github.com/develonrails/carbonate/internal/session"
 )
 
-const appID = "io.github.develonrails.Carbonate"
+// appID is a variable so that a development build can run beside the real one
+// under its own ID: -ldflags "-X main.appID=io.github.develonrails.Carbonate.Devel".
+// Inside a Flatpak it must match the app ID, or the sandbox refuses the bus name.
+var appID = "io.github.develonrails.Carbonate"
 
 func main() {
 	background, args := takeBackgroundFlag(os.Args)

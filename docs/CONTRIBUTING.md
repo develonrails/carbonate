@@ -98,6 +98,24 @@ flatpak run org.flatpak.Builder --force-clean --user --install builddir \
     io.github.develonrails.Carbonate.yml
 ```
 
+### A development build beside the installed one
+
+`io.github.develonrails.Carbonate.Devel.yml` builds the same app under its own
+ID, so it runs next to an installed Carbonate with its own sandbox, session,
+keyring entry and bus name. Give it another port before the first start, or
+the two bridges fight over 8080:
+
+```sh
+d=~/.var/app/io.github.develonrails.Carbonate.Devel/config/carbonate
+mkdir -p "$d" && echo '{"address":"127.0.0.1:8081"}' > "$d/window.json"
+flatpak run org.flatpak.Builder --force-clean --user --install builddir-devel \
+    io.github.develonrails.Carbonate.Devel.yml
+```
+
+The window takes its application ID from `main.appID`, which the Devel
+manifest sets with `-ldflags`; inside a Flatpak it must match the app ID or
+the sandbox refuses the bus name.
+
 Flathub builds with no network, so every dependency is listed in
 `build/flatpak/go.mod.yml` as a module zip and unpacked into `vendor/`. After
 changing a dependency, regenerate it:
