@@ -43,15 +43,22 @@ func main() {
 	app.ConnectActivate(func() {
 		if window == nil {
 			window = newUI(app, background)
-		}
 
-		// Started at login: serve, and stay off the screen. GApplication
-		// would otherwise quit an application with no window, so it is held
-		// open explicitly.
-		if window.hidden {
-			app.Hold()
+			// Started at login: serve, and stay off the screen. GApplication
+			// would otherwise quit an application with no window, so it is
+			// held open explicitly.
+			//
+			// Only this first activation is the login start. Any later one
+			// is a person asking for the window — from the launcher, or the
+			// system's list of background apps — and must get it. Checking
+			// hidden on every activation left a bridge started at login
+			// with no way to open its window at all.
+			if window.hidden {
+				window.held = true
+				app.Hold()
 
-			return
+				return
+			}
 		}
 
 		window.show()
@@ -142,6 +149,11 @@ type ui struct {
 	// moment anything needs a person.
 	hidden bool
 
+	// held is set while the application holds itself open for a start at
+	// login. Once the window is on screen it keeps the application alive
+	// on its own, so the hold is given back.
+	held bool
+
 	bridgePassword *adw.ActionRow
 	calendarRow    *adw.ActionRow
 	contactsRow    *adw.ActionRow
@@ -205,9 +217,7 @@ func (u *ui) reveal() {
 		return
 	}
 
-	u.hidden = false
-
-	u.window.Present()
+	u.show()
 }
 
 // offlineGrace is how long a start at login waits for Proton to become
@@ -288,7 +298,15 @@ func (u *ui) showServing(page *adw.NavigationPage) {
 	u.pages.Replace([]*adw.NavigationPage{page})
 }
 
+// show puts the window on screen, whether or not carbonate started hidden.
 func (u *ui) show() {
+	u.hidden = false
+
+	if u.held {
+		u.held = false
+		u.app.Release()
+	}
+
 	u.window.Present()
 }
 
