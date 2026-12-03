@@ -186,6 +186,16 @@ func newUI(app *adw.Application, background bool) *ui {
 
 	u.installActions()
 
+	// Drive can stop on its own — Proton ending the session, the helper
+	// failing — and its row is where that has to show.
+	u.bridge.onDriveProblem = func(message string) {
+		glib.IdleAdd(func() {
+			if row := u.services[proton.Drive]; row != nil {
+				row.render(message)
+			}
+		})
+	}
+
 	// Closing the window is not always quitting. Someone who asked for the
 	// bridge to keep serving means the button to mean "put it away", and a
 	// hidden window keeps the application alive on its own.
@@ -324,7 +334,7 @@ func (u *ui) afterUnlock(ctx context.Context, connectErr error, andStart bool) {
 	driveErr := u.bridge.checkDrive(ctx)
 
 	glib.IdleAdd(func() {
-		u.showServing(u.homePage(andStart && connectErr == nil && u.bridge.connected()))
+		u.showServing(u.homePage(andStart && u.bridge.servable()))
 
 		if connectErr != nil {
 			u.services[proton.CalendarContacts].render(friendly(connectErr))
@@ -624,7 +634,7 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 	bridgeGroup.SetTitle("Bridge")
 
 	power := adw.NewSwitchRow()
-	power.SetTitle("Serve calendars and contacts")
+	power.SetTitle("Serve to your apps")
 	power.SetSubtitle("Stopped")
 	bridgeGroup.Add(power)
 
@@ -743,7 +753,7 @@ func (u *ui) bridgeSettingsPage() (*adw.NavigationPage, *adw.EntryRow) {
 	details.SetTitle("Set up your calendar app")
 	details.SetDescription("Use the bridge password, not your Proton password.")
 
-	u.usernameRow = copyableRow(u, "Username", u.bridge.account())
+	u.usernameRow = copyableRow(u, "Username", u.bridge.clientAccount())
 	u.bridgePassword = copyableRow(u, "Bridge password", u.bridge.currentPassword())
 	u.calendarRow = copyableRow(u, "Calendar address", "http://"+u.prefs.listenOn()+"/caldav/")
 	u.contactsRow = copyableRow(u, "Contacts address", "http://"+u.prefs.listenOn()+"/carddav/")
@@ -790,17 +800,17 @@ func (u *ui) bridgeSettingsPage() (*adw.NavigationPage, *adw.EntryRow) {
 // starts it when asked: after connecting, after a start at login, after an
 // unlock from the keyring — the only reasons those are worth having.
 func (u *ui) refreshBridge(andStart bool) {
-	connected := u.bridge.connected()
+	servable := u.bridge.servable()
 
 	for _, g := range u.bridgeGroups {
-		g.SetVisible(connected)
+		g.SetVisible(servable)
 	}
 
 	if u.usernameRow != nil {
-		u.usernameRow.SetSubtitle(u.bridge.account())
+		u.usernameRow.SetSubtitle(u.bridge.clientAccount())
 	}
 
-	if connected && andStart && u.startBridge != nil {
+	if servable && andStart && u.startBridge != nil {
 		u.startBridge()
 	}
 }

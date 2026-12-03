@@ -197,6 +197,87 @@ building anything:
    - Not verified: whether the node26 extension is available for the GNOME 50
      SDK, and whether esbuild handles the `.ts` exports.
 
+## Spike result (3 December 2026)
+
+Proton's SDK (`@protontech/drive-sdk` 0.25.0, `@protontech/crypto` 2.2.0)
+runs under plain Node 26, with a Drive session carbonate got from the browser
+(`proton.BeginFork(ctx, proton.Drive)`), on a free test account:
+
+- root folder reached in 0.5 s; children listed with their names decrypted;
+- a 550 kB image downloaded in 0.44 s, signature verified;
+- the session refreshed itself under `external-drive-carbonate@…`.
+
+What it took (branch `spike/drive-sdk`, `spike/drive-sdk/list.ts`, not for
+merging):
+
+- Proton's account package (`incubating/account/js`, MIT, not on npm) copied
+  in, for the API client, token refresh and address keys. Its
+  `SessionCredentials` is a small in-memory class here; rotated tokens are
+  written straight back.
+- esbuild bundles it to one 1.6 MB `.mjs`, with
+  `--alias:openpgp/lightweight=openpgp`, because `@protontech/crypto` imports
+  openpgp's browser-only build. No `--conditions=browser`, and no
+  `createRequire` banner: the SDK already declares one.
+- The SDK logs every request at INFO through its default telemetry. The
+  helper passes its own, quiet one.
+- `FileDownloader.getSeekableStream()` exists, so a `GET` with `Range` can be
+  answered without downloading the whole file first.
+
+**Changed by the spike:** the helper owns the Drive session while it runs,
+rather than sending each request through carbonate. Proton's account package
+already refreshes tokens, and keeping that in one place is simpler than
+proxying. carbonate keeps storing `drive.json`. It passes the session to the
+helper at start and stores every rotated token the helper reports back, and
+it stops refreshing the Drive session itself while the helper runs.
+
+## Where it stands (3 December 2026, evening)
+
+Branch `feat/drive-files`, on top of `feat/browser-sign-in` (PR #34). Work in
+progress, no PR yet.
+
+**Built, tests green:**
+
+- `drive-helper/`, the Node helper (GPL-3.0). It does read-only stat, list
+  and read over a Unix socket. Listings are cached per folder until Proton's
+  events say otherwise, and for at most 10 minutes. At most 4 listings run at
+  once. A 64 MiB cache holds decrypted 1 MiB chunks, and an open reader is
+  reused for 30 s.
+- `internal/drive`: starts the helper, stores the tokens it rotates, and
+  serves a read-only `webdav.FileSystem`. Stats come from the last listing,
+  so WebDAV's question per entry does not reach the helper. `Switch` is an
+  empty folder until Drive is connected.
+- The server serves files at `/`, so GNOME Online Accounts works with the
+  Files field left empty. `caldav`, `carddav` and `.well-known` at the top of
+  Drive are hidden. The bridge also runs with only Drive connected, for free
+  accounts.
+- The window starts and stops the helper with the bridge, and shows Drive
+  problems on its row.
+- The Devel manifest carries Node 26 (`org.freedesktop.Sdk.Extension.node26`)
+  and a prebuilt `drive-helper/dist/drive-helper.mjs`.
+
+**Next:**
+
+1. Live test in the Devel build with the free test account: Drive → Disconnect
+   (the author's account), then Connect with the test account. Check:
+   - `gio mount dav://127.0.0.1:8081/` with the bridge password, then
+     `gio list`, `gio cat` a file;
+   - GNOME Files through a GNOME Online Accounts account;
+   - Activity for helper errors.
+2. Phase 2, writing, on the test account only: PUT (new file and new
+   revision), MKCOL, MOVE, DELETE to the trash.
+3. Phase 3, packaging: build the helper inside the Flatpak, offline, from
+   `package-lock.json` (flatpak-node-generator), in the release manifest too.
+   Until then a release build has no helper, and a connected Drive says so on
+   its row.
+4. Not for merging: `spike/drive-sdk/` and `cmd/drive-session-spike/`.
+
+**On another machine:**
+
+- Go, and gtk4 headers for the window (see CONTRIBUTING).
+- Node ≥ 24 for `drive-helper` (`npm ci --ignore-scripts && npm run build && npm run check`).
+- For the Devel Flatpak: `org.gnome.Sdk//50`, the golang and node26 SDK
+  extensions, and a prebuilt helper.
+
 ## Phases
 
 1. **Spike**: the three questions above, with a script that lists the Drive

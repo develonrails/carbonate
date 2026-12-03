@@ -165,3 +165,23 @@ func TestIndexAdvertisesDAVOnGet(t *testing.T) {
 		t.Error("the index page carries no Dav header")
 	}
 }
+
+func TestRootServesFilesAndStillAnswersOptions(t *testing.T) {
+	root := Root(nil, nil)
+
+	rec := httptest.NewRecorder()
+	root.ServeHTTP(rec, httptest.NewRequest(http.MethodOptions, "/", nil))
+
+	if dav := rec.Header().Get("Dav"); !strings.Contains(dav, "1") || !strings.Contains(dav, "calendar-access") {
+		t.Errorf("OPTIONS / Dav = %q; GNOME Online Accounts needs class 1 there", dav)
+	}
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("PROPFIND", "/", nil)
+	req.Header.Set("Depth", "1")
+	root.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND / = %d; GVfs mounts the root as a folder", rec.Code)
+	}
+}

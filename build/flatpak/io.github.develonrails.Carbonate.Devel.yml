@@ -9,6 +9,7 @@ sdk: org.gnome.Sdk
 
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.golang
+  - org.freedesktop.Sdk.Extension.node26
 
 command: carbonate-gui
 
@@ -53,6 +54,13 @@ modules:
 
       - install -Dm755 carbonate-gui /app/bin/carbonate-gui
       - install -Dm755 carbonate /app/bin/carbonate
+
+      # Drive: Node, copied into the app so that nothing is needed at run
+      # time, and the helper. In this development build the helper is the
+      # bundle built beforehand (cd drive-helper && npm run build); the
+      # release build will build it here, offline, from locked sources.
+      - FLATPAK_DEST=/app /usr/lib/sdk/node26/install.sh
+      - install -Dm644 drive-helper/dist/drive-helper.mjs /app/lib/carbonate/drive-helper.mjs
       # Development build: its own ID, so it runs beside the installed app
       # with its own sandbox, session, keyring entry and bus name.
       - sed -e 's/^Name=Carbonate$/Name=Carbonate (Devel)/'

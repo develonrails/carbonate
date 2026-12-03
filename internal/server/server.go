@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/net/webdav"
+
 	"github.com/develonrails/carbonate/internal/caldav"
 	"github.com/develonrails/carbonate/internal/carddav"
 	"github.com/develonrails/carbonate/internal/proton"
@@ -50,6 +52,10 @@ type Options struct {
 	// Paths is the file that keeps the addresses of calendars created
 	// through carbonate. Empty keeps them only while the process lives.
 	Paths string
+
+	// Files is served as WebDAV from the root of the address — Proton Drive,
+	// when it is connected. Nil serves an empty folder.
+	Files webdav.FileSystem
 }
 
 // PathsFile returns where the addresses of calendars created through
@@ -73,27 +79,38 @@ func Serve(ctx context.Context, conn *proton.Conn, opts Options) error {
 	// Every line the bridge logs goes through here, so every line is stamped.
 	activity := Stamped(opts.Activity)
 
-	calendars := caldav.New(caldav.Logging(caldav.NewStore(conn, activity), activity), activity)
+	mux := http.NewServeMux()
 
-	if opts.Paths != "" {
-		// Not worth refusing to start over: every calendar is still served,
-		// and only the ones created through carbonate would move.
-		if err := calendars.RememberPaths(opts.Paths); err != nil {
-			fmt.Fprintf(out, "carbonate: %v\n", err)
+	// Without a calendar session — an account that only connected Drive —
+	// the calendar paths stay unclaimed and answer 404, and files are all
+	// there is.
+	if conn != nil {
+		calendars := caldav.New(caldav.Logging(caldav.NewStore(conn, activity), activity), activity)
+
+		if opts.Paths != "" {
+			// Not worth refusing to start over: every calendar is still
+			// served, and only the ones created through carbonate would move.
+			if err := calendars.RememberPaths(opts.Paths); err != nil {
+				fmt.Fprintf(out, "carbonate: %v\n", err)
+			}
+		}
+		addressBook := carddav.New(carddav.NewStore(conn, activity))
+
+		go calendars.Watch(ctx, opts.Watch, activity)
+
+		mux.Handle("/caldav/", calendars.Handler())
+		mux.Handle("/carddav/", addressBook.Handler())
+
+		// Clients given only a hostname find their way from here.
+		mux.Handle("/.well-known/caldav", calendars.Handler())
+		mux.Handle("/.well-known/carddav", addressBook.Handler())
+	} else {
+		for _, p := range []string{"/caldav/", "/carddav/", "/.well-known/caldav", "/.well-known/carddav"} {
+			mux.Handle(p, http.NotFoundHandler())
 		}
 	}
-	addressBook := carddav.New(carddav.NewStore(conn, activity))
 
-	go calendars.Watch(ctx, opts.Watch, activity)
-
-	mux := http.NewServeMux()
-	mux.Handle("/caldav/", calendars.Handler())
-	mux.Handle("/carddav/", addressBook.Handler())
-
-	// Clients given only a hostname find their way from here.
-	mux.Handle("/.well-known/caldav", calendars.Handler())
-	mux.Handle("/.well-known/carddav", addressBook.Handler())
-	mux.HandleFunc("/", Index)
+	mux.Handle("/", Root(opts.Files, activity))
 
 	guarded := Authenticated(username, password, Logged(mux, activity))
 
@@ -191,9 +208,42 @@ func Equal(a, b string) bool {
 }
 
 // davCompliance is what the root claims to be. The collections below it
-// answer with their own, narrower classes; this is the union, because both
-// protocols are served from this one address.
-const davCompliance = "1, 3, calendar-access, addressbook"
+// answer with their own, narrower classes; this is the union, because all of
+// it is served from this one address — files too, from the root itself.
+const davCompliance = "1, 2, 3, calendar-access, addressbook"
+
+// Root serves files from the root of the address, so that GNOME Online
+// Accounts, given only the server's address and Files switched on, mounts
+// Proton Drive with nothing more to fill in. The CalDAV and CardDAV paths are
+// matched first by the mux; only what they do not claim reaches here.
+//
+// The bare address keeps answering OPTIONS with the full compliance list, and
+// a browser asking for it still gets the pointer to the two collections.
+func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
+	if files == nil {
+		files = webdav.NewMemFS()
+	}
+
+	dav := &webdav.Handler{
+		FileSystem: files,
+		LockSystem: webdav.NewMemLS(),
+		Logger: func(r *http.Request, err error) {
+			if err != nil && activity != nil {
+				fmt.Fprintf(activity, "Files: %s %s: %v\n", r.Method, r.URL.Path, err)
+			}
+		},
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" && (r.Method == http.MethodOptions || r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			Index(w, r)
+
+			return
+		}
+
+		dav.ServeHTTP(w, r)
+	})
+}
 
 // index points a browser, or a curious client, at the two collections.
 //
@@ -212,7 +262,7 @@ func Index(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Dav", davCompliance)
-		w.Header().Set("Allow", "OPTIONS, GET, HEAD")
+		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
 		w.WriteHeader(http.StatusNoContent)
 
 		return

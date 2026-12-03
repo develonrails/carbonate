@@ -41,7 +41,7 @@ func (s *serviceRow) title() string {
 
 func (s *serviceRow) blurb() string {
 	if s.service == proton.Drive {
-		return "Your Proton Drive as a folder in Files. Coming soon."
+		return "Your Proton Drive in Files, through GNOME Online Accounts. Read-only for now."
 	}
 
 	return "For GNOME Calendar, Contacts, Thunderbird and more. Requires a paid Proton Mail plan."
@@ -245,7 +245,7 @@ func (s *serviceRow) connect() {
 
 			s.u.bridgePassword.SetSubtitle(password)
 			s.render("")
-			s.u.refreshBridge(s.service == proton.CalendarContacts)
+			s.u.refreshBridge(true)
 		})
 	}()
 }

@@ -1,0 +1,17 @@
+{
+  "name": "carbonate-drive-spike",
+  "private": true,
+  "description": "Throwaway spike: does Proton's Drive SDK run under plain Node with carbonate's browser session? Not for merging.",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild list.ts --bundle --platform=node --format=esm --target=node26 --alias:openpgp/lightweight=openpgp --outfile=dist/list.mjs"
+  },
+  "dependencies": {
+    "@protontech/crypto": "2.2.0",
+    "@protontech/drive-sdk": "0.25.0",
+    "ky": "^2.0.0"
+  },
+  "devDependencies": {
+    "esbuild-wasm": "^0.25.0"
+  }
+}
