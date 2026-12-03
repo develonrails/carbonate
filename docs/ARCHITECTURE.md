@@ -40,7 +40,8 @@ Worth knowing before planning the write path:
 - **Contacts have full CRUD** — `CreateContacts`, `UpdateContact`,
   `DeleteContacts`. CardDAV can be complete on this library alone.
 - **Drive is partly there** (`ListVolumes`, `ListShares`, `GetLink`,
-  `ListChildren`, `GetBlock`) — read-only, and out of scope for carbonate.
+  `ListChildren`, `GetBlock`) — read-only. carbonate's Drive support goes
+  through Proton's own SDK instead; see FILES-PLAN.md.
 - **A fake Proton server ships in `go-proton-api/server`.** It backs our auth
   integration tests: real SRP, real key unlocking, no network and no account.
   It does *not* implement the calendar endpoints, so calendar work will need
@@ -336,9 +337,11 @@ anywhere Proton publishes.
   ("platform and product must be separated"), `linux-calendar@5.0.0` with 5002,
   and `linux-bridge@3.0.0` with 8004, "operation not allowed".
 
-  So carbonate cannot identify as what it is. `mail` is the one that works,
-  and the official Bridge requires a paid plan while carbonate works on a free
-  one — worth knowing before anyone decides to be more honest here.
+  So carbonate cannot identify as what it is. `mail` is the one that works.
+  Since late 2026 Proton also refuses it to free accounts: a new login, by
+  password or through the browser, gets 422 with code 9200, "Unlock access by
+  upgrading to any paid Proton Mail plan". Sessions created before that keep
+  working.
 - **The fake server serves TLS by default** with a self-signed certificate that
   go-proton-api refuses. Tests use `server.WithTLS(false)`.
 - **Calendar names are not encrypted.** Almost everything in Proton Calendar
@@ -389,6 +392,39 @@ anywhere Proton publishes.
   TODO of its own. A client is entitled to read that as a new resource having
   appeared. The backend is the only thing that knows which happened, so it says
   so through the request context and davcompat turns the reply into 204.
+
+## Signing in through the browser
+
+The window signs in the way Proton's own desktop apps and Drive CLI do, and
+never handles the Proton password (`internal/proton/fork.go`):
+
+1. `GET /auth/v4/sessions/forks`, unauthenticated, returns a `Selector` and a
+   `UserCode`.
+2. carbonate makes a 32-byte key and opens
+   `https://account.proton.me/desktop/login?app=<app>&pv=3#payload=0:<UserCode>:<base64 key>:<client ID>`.
+   The key is in the fragment, so it never reaches a server.
+3. It polls `GET /auth/v4/sessions/forks/<Selector>`: 422 with code 2001 until
+   the person has signed in, then UID, tokens, and a payload — AES-256-GCM,
+   nonce first, tag last, `"fork"` as associated data — holding the *salted*
+   key password.
+
+The app and the client ID must match (the account page checks that the client
+ID contains the app), and together they decide what the session may do. Tried
+on 3 December 2026:
+
+| App version | Client ID, app | Free account | Paid account |
+|---|---|---|---|
+| `linux-mail@1.0.0` | `linux-mail`, `mail` | refused, 9200 | calendar, contacts, mail — **no Drive** |
+| `external-drive-carbonate@…` | `external-drive`, `drive` | Drive and contacts — **no calendar** (403, 9100 on members) | same |
+| `external-calendar-…`, `external-mail-…` | — | 5002, no such client | — |
+
+No third-party session gets calendar and Drive together, so carbonate keeps
+two: `auth.json` for calendar and contacts, `drive.json` beside it for Drive.
+Each records the app version it was created under (`Session.AppVersion`) and
+refreshes under that same one; a session from before the field has none and
+is read as `linux-mail`. A session from the browser carries no mailbox
+password, so if its salted key password stops opening the keys — after a key
+rotation — the only way back is to connect again.
 
 ## The write path
 
