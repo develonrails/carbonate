@@ -94,7 +94,7 @@ func hostURL() string {
 
 // newAnonymousManager returns a Manager able to perform a login.
 func newAnonymousManager(ctx context.Context) (*api.Manager, error) {
-	m := newManager()
+	m := newManager(appVersion())
 
 	sess, err := newUnauthSession(ctx, hostURL(), appVersion())
 	if err != nil {
