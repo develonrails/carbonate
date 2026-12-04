@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/develonrails/carbonate/internal/proton"
 	"github.com/develonrails/carbonate/internal/session"
 )
 
@@ -187,7 +188,12 @@ func Start(ctx context.Context, cfg Config) (*Helper, error) {
 		"uid":          cfg.Session.UID,
 		"refreshToken": cfg.Session.RefreshToken,
 		"keyPassword":  string(cfg.Session.SaltedKeyPassword),
-		"appVersion":   cfg.Session.AppVersion,
+
+		// The session speaks the version it was created under, here as
+		// everywhere else it is resumed. A session that recorded none — one
+		// written before carbonate did — would otherwise send an empty
+		// header, which Proton refuses.
+		"appVersion": proton.VersionFor(cfg.Session.AppVersion),
 	})
 
 	if _, err := stdin.Write(append(line, '\n')); err != nil {

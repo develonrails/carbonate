@@ -53,12 +53,20 @@ const (
 // for third-party Drive clients ask for exactly this shape.
 var DriveAppVersion = "external-drive-carbonate@0.1.0-alpha"
 
+// appVersion is what a new session for this service is created as. The
+// override applies to both services: it is set to try a different client
+// version, and whatever a session is created as it then keeps — see
+// VersionFor.
 func (s Service) appVersion() string {
+	if v := versionOverride(); v != "" {
+		return v
+	}
+
 	if s == Drive {
 		return DriveAppVersion
 	}
 
-	return appVersion()
+	return defaultAppVersion
 }
 
 // app is what account.proton.me is told the sign-in is for. It must be part
@@ -252,7 +260,7 @@ func (f *Fork) Wait(ctx context.Context) (*session.Session, error) {
 // SignOut ends a stored session at Proton, so that disconnecting leaves no
 // session behind in the account's list.
 func SignOut(ctx context.Context, s *session.Session) error {
-	m := newManager(versionFor(s.AppVersion))
+	m := newManager(VersionFor(s.AppVersion))
 	defer m.Close()
 
 	c, _, err := m.NewClientWithRefresh(ctx, s.UID, s.RefreshToken)

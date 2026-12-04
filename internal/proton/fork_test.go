@@ -208,17 +208,53 @@ func TestForkWaitStopsWhenCancelled(t *testing.T) {
 func TestVersionForSession(t *testing.T) {
 	t.Setenv("CARBONATE_APP_VERSION", "")
 
-	if got := versionFor(""); got != defaultAppVersion {
+	if got := VersionFor(""); got != defaultAppVersion {
 		t.Errorf("old session: %q, want %q", got, defaultAppVersion)
 	}
 
-	if got := versionFor(DriveAppVersion); got != DriveAppVersion {
+	if got := VersionFor(DriveAppVersion); got != DriveAppVersion {
 		t.Errorf("Drive session: %q", got)
+	}
+
+	// Proton ties a session to the version it was created under, so the
+	// override must not reach one that already exists: it would be refused.
+	t.Setenv("CARBONATE_APP_VERSION", "debug@1.0.0")
+
+	if got := VersionFor(DriveAppVersion); got != DriveAppVersion {
+		t.Errorf("override reached a stored session: %q", got)
+	}
+
+	// A session from before carbonate recorded a version has nothing else to
+	// go on, so the override still speaks for those.
+	if got := VersionFor(""); got != "debug@1.0.0" {
+		t.Errorf("old session with an override: %q", got)
+	}
+}
+
+// TestOverrideAppliesWhenASessionIsCreated pins the other half: the override
+// is for the session being made, and a Drive session made under it keeps it,
+// so every later use agrees with the first.
+func TestOverrideAppliesWhenASessionIsCreated(t *testing.T) {
+	t.Setenv("CARBONATE_APP_VERSION", "")
+
+	if got := Drive.appVersion(); got != DriveAppVersion {
+		t.Errorf("Drive: %q, want %q", got, DriveAppVersion)
+	}
+
+	if got := CalendarContacts.appVersion(); got != defaultAppVersion {
+		t.Errorf("calendar: %q, want %q", got, defaultAppVersion)
 	}
 
 	t.Setenv("CARBONATE_APP_VERSION", "debug@1.0.0")
 
-	if got := versionFor(DriveAppVersion); got != "debug@1.0.0" {
-		t.Errorf("override: %q", got)
+	for _, service := range []Service{Drive, CalendarContacts} {
+		created := service.appVersion()
+		if created != "debug@1.0.0" {
+			t.Errorf("%v created as %q, want the override", service, created)
+		}
+
+		if got := VersionFor(created); got != created {
+			t.Errorf("%v resumed as %q, want %q", service, got, created)
+		}
 	}
 }

@@ -55,23 +55,39 @@ var ErrFIDO2Unsupported = errors.New("account requires a FIDO2 security key, whi
 // CARBONATE_APP_VERSION overrides it, for the day this stops being true.
 const defaultAppVersion = "linux-mail@1.0.0"
 
-func appVersion() string {
-	return versionFor("")
+// versionOverride is CARBONATE_APP_VERSION, empty when it is not set.
+func versionOverride() string {
+	return os.Getenv("CARBONATE_APP_VERSION")
 }
 
-// versionFor is the app version a session must keep using: the one it was
-// created under, unless CARBONATE_APP_VERSION overrides everything. A
-// session with none on record predates the field, and signed in as mail.
-func versionFor(sessionVersion string) string {
-	if v := os.Getenv("CARBONATE_APP_VERSION"); v != "" {
+// appVersion is what a session being created identifies as.
+func appVersion() string {
+	if v := versionOverride(); v != "" {
 		return v
 	}
 
+	return defaultAppVersion
+}
+
+// VersionFor is what a session that already exists identifies as: the
+// version it was created under, which is recorded in the session itself.
+//
+// The override deliberately does not apply here. Proton ties a session to the
+// app version that asked for it, so speaking a different one on a refresh is
+// what gets an existing session refused — and a Drive session created as
+// DriveAppVersion would otherwise be resumed as linux-mail, or as whatever
+// the environment happened to say. Setting the override changes what the
+// *next* session is created as, and that session then keeps it for life.
+//
+// A session from before carbonate recorded a version has nothing to go on, so
+// the override still speaks for those: it is the only way to say what they
+// are.
+func VersionFor(sessionVersion string) string {
 	if sessionVersion != "" {
 		return sessionVersion
 	}
 
-	return defaultAppVersion
+	return appVersion()
 }
 
 // apiURL returns the Proton API host. Empty means the production API; tests
@@ -717,7 +733,7 @@ type TokenStore interface {
 func Resume(ctx context.Context, store TokenStore) (*Conn, error) {
 	s := store.Session()
 
-	version := versionFor(s.AppVersion)
+	version := VersionFor(s.AppVersion)
 	m := newManager(version)
 
 	c, auth, err := m.NewClientWithRefresh(ctx, s.UID, s.RefreshToken)
