@@ -2,12 +2,16 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -201,11 +205,19 @@ func announce(activity io.Writer, addr string, watch time.Duration) {
 // The listener is on loopback and unencrypted, so this is not protecting the
 // wire — it stops other local processes, and anything a browser can be tricked
 // into sending, from reaching your calendar.
+//
+// Two accounts are accepted: the bridge's own, for everything, and FilesUser
+// with FilesPassword, for files only.
 func Authenticated(username, password string, next http.Handler) http.Handler {
+	filesPassword := FilesPassword(password)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
 
-		if !ok || !Equal(user, username) || !Equal(pass, password) {
+		bridge := ok && Equal(user, username) && Equal(pass, password)
+		files := ok && Equal(user, FilesUser) && Equal(pass, filesPassword) && !calendarPath(path.Clean("/"+r.URL.Path))
+
+		if !bridge && !files {
 			w.Header().Set("WWW-Authenticate", `Basic realm="carbonate", charset="UTF-8"`)
 			http.Error(w, "unauthorised", http.StatusUnauthorized)
 
@@ -214,6 +226,32 @@ func Authenticated(username, password string, next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// FilesUser is who GNOME Files signs in as, through the Proton Drive
+// bookmark. Its password is FilesPassword, and it reaches files only.
+const FilesUser = "proton-drive"
+
+// FilesPassword is the password for FilesUser, derived from the bridge
+// password so that there is nothing more to store.
+//
+// The bookmark has GNOME Files find its password in the keyring, where GVfs
+// hands it to anything that asks GVfs to mount the address. The bridge
+// password itself would open the calendars and the address book too, and
+// decrypt the stored Proton sessions. This one opens Drive's files and
+// nothing else, and the bridge password cannot be worked back out of it.
+func FilesPassword(bridgePassword string) string {
+	mac := hmac.New(sha256.New, []byte(bridgePassword))
+	mac.Write([]byte("carbonate: Proton Drive in GNOME Files"))
+
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// calendarPath is what the files-only password does not open.
+func calendarPath(p string) bool {
+	return p == "/caldav" || p == "/carddav" ||
+		strings.HasPrefix(p, "/caldav/") || strings.HasPrefix(p, "/carddav/") ||
+		strings.HasPrefix(p, "/.well-known/")
 }
 
 // equal compares in constant time, so a wrong password cannot be found one
@@ -325,14 +363,24 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 			}
 		}
 
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			// Files come from Drive, and in a shared folder from anyone with
-			// access to it. Served from the same address as the calendars,
-			// an HTML file opened in a browser would run as this origin; a
-			// sandbox and no sniffing keep it a file.
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		// Files come from Drive, and in a shared folder from anyone with
+		// access to it. Served from the same address as the calendars, an
+		// HTML file opened in a browser would run as this origin; a sandbox
+		// and no sniffing keep it a file. On every response from here, not
+		// only GET's: WebDAV answers POST with the file just the same.
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 
+		// Nothing WebDAV does here needs POST; a form posted across sites
+		// is the one way left to make a browser fetch a file with a body.
+		if r.Method == http.MethodPost {
+			w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+
+			return
+		}
+
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			// The type Drive knows saves net/http from reading the start of
 			// the file to guess it — a download of a whole block, for a HEAD.
 			if fi, err := files.Stat(r.Context(), r.URL.Path); err == nil && !fi.IsDir() {

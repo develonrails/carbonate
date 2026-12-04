@@ -175,7 +175,14 @@ func editBookmarks(edit func(string) string) error {
 		return err
 	}
 
-	if err := tmp.Chmod(0o644); err != nil {
+	// The file keeps the permissions it had: someone who made theirs private
+	// should not find it readable by everyone after Carbonate wrote to it.
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+
+	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
 	}

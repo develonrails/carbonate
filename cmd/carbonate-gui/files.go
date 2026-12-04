@@ -11,13 +11,19 @@ import (
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
 	"github.com/develonrails/carbonate/internal/places"
+	"github.com/develonrails/carbonate/internal/server"
 )
 
 // placeDrive puts Proton Drive in the sidebar of GNOME Files under its own
 // name, or takes it out, and returns the bookmark now in place — empty once
 // removed. GNOME Online Accounts would show Drive as the account's address; a
-// bookmark can be called Proton Drive. The bridge password goes where GNOME
-// Files looks for it, so opening the bookmark asks for nothing.
+// bookmark can be called Proton Drive.
+//
+// The bookmark signs in as server.FilesUser, whose password opens files and
+// nothing else, and that password goes where GNOME Files looks for it, so
+// opening the bookmark asks for nothing. Not the bridge password: GVfs hands
+// a stored password to anything that asks it to mount the address, and the
+// bridge password opens the calendars too, and the stored sessions.
 //
 // previous is the bookmark carbonate added before, if any: it is replaced,
 // so a change of address or account leaves no dead one behind.
@@ -66,7 +72,10 @@ func placeDrive(on bool, previous, user, addr, password string) (string, error) 
 // after a failure, is not what was asked for.
 func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
 	previous := u.prefs.FilesBookmark
-	user, addr, password := u.bridge.clientAccount(), u.prefs.listenOn(), u.bridge.currentPassword()
+	user, addr, password := server.FilesUser, u.prefs.listenOn(), ""
+	if bridgePassword := u.bridge.currentPassword(); bridgePassword != "" && u.bridge.driveAccount() != "" {
+		password = server.FilesPassword(bridgePassword)
+	}
 
 	go func() {
 		uri, err := placeDrive(on, previous, user, addr, password)

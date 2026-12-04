@@ -169,3 +169,23 @@ func TestALinkThatCannotBeFollowedIsLeftAlone(t *testing.T) {
 		t.Error("the link was replaced")
 	}
 }
+
+func TestAPrivateBookmarksFileStaysPrivate(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FLATPAK_ID", "")
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	path := filepath.Join(dir, "gtk-3.0", "bookmarks")
+	os.MkdirAll(filepath.Dir(path), 0o700)
+	os.WriteFile(path, []byte(others), 0o600)
+
+	if err := AddBookmark(URI(FilesUserForTest, "127.0.0.1:8080"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode after writing = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+const FilesUserForTest = "proton-drive"

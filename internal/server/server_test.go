@@ -253,11 +253,20 @@ func TestFilesAreServedSandboxed(t *testing.T) {
 	f.Write([]byte("<script>alert(1)</script>"))
 	f.Close()
 
-	rec := httptest.NewRecorder()
-	Root(fs, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/page.html", nil))
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, "PROPFIND"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/page.html", nil)
+		req.Header.Set("Depth", "0")
+		Root(fs, nil).ServeHTTP(rec, req)
 
-	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
-		t.Errorf("a file from Drive was served able to run as this origin: %v", rec.Header())
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
+			t.Errorf("%s served a file able to run as this origin: %v", method, rec.Header())
+		}
+
+		// WebDAV would answer POST with the file; nothing here needs it.
+		if method == http.MethodPost && (rec.Code != http.StatusMethodNotAllowed || strings.Contains(rec.Body.String(), "<script>")) {
+			t.Errorf("POST = %d %q", rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -279,6 +288,40 @@ func TestOnlyTheBridgesOwnAddressIsAnswered(t *testing.T) {
 
 		if rec.Code != want {
 			t.Errorf("Host %s = %d, want %d", host, rec.Code, want)
+		}
+	}
+}
+
+func TestTheFilesPasswordOpensFilesOnly(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	guarded := Authenticated("user@proton.me", "bridge-password", inner)
+
+	files := FilesPassword("bridge-password")
+	if files == "bridge-password" || files == "" || files == FilesPassword("another-password") {
+		t.Fatalf("FilesPassword = %q", files)
+	}
+
+	for _, c := range []struct {
+		user, pass, path string
+		want             int
+	}{
+		{FilesUser, files, "/", http.StatusOK},
+		{FilesUser, files, "/Photos/cat.png", http.StatusOK},
+		{FilesUser, files, "/caldav/", http.StatusUnauthorized},
+		{FilesUser, files, "/carddav/principal/", http.StatusUnauthorized},
+		{FilesUser, files, "/.well-known/caldav", http.StatusUnauthorized},
+		{FilesUser, files, "/x/../caldav/principal/", http.StatusUnauthorized},
+		{FilesUser, "bridge-password", "/", http.StatusUnauthorized},
+		{"user@proton.me", files, "/", http.StatusUnauthorized},
+		{"user@proton.me", "bridge-password", "/caldav/", http.StatusOK},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, c.path, nil)
+		req.SetBasicAuth(c.user, c.pass)
+		guarded.ServeHTTP(rec, req)
+
+		if rec.Code != c.want {
+			t.Errorf("%s on %s = %d, want %d", c.user, c.path, rec.Code, c.want)
 		}
 	}
 }

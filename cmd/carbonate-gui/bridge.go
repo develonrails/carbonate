@@ -48,6 +48,14 @@ type bridge struct {
 	driveRun      int
 	driveCancel   context.CancelFunc
 
+	// driveStarted is closed when the start under way has finished, one way
+	// or the other; stopDrive waits for it, so no new start overlaps an old
+	// helper still on its way out.
+	driveStarted chan struct{}
+
+	// sessionWrite keeps the helper's token rotations to one write at a time.
+	sessionWrite sync.Mutex
+
 	// onDriveProblem tells the window that Drive stopped working, in words
 	// for its row.
 	onDriveProblem func(string)
@@ -478,7 +486,12 @@ func (b *bridge) startDrive() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	b.driveCancel = cancel
+
+	started := make(chan struct{})
+	b.driveStarted = started
 	b.mu.Unlock()
+
+	defer close(started)
 
 	defer func() {
 		b.mu.Lock()
@@ -514,6 +527,9 @@ func (b *bridge) startDrive() {
 			if !current {
 				return
 			}
+
+			b.sessionWrite.Lock()
+			defer b.sessionWrite.Unlock()
 
 			if err := session.NewFile(path, password, sess).Update(uid, refreshToken); err != nil {
 				fmt.Fprintf(activity, "Drive: could not store the refreshed session: %v\n", err)
@@ -575,7 +591,7 @@ func (b *bridge) startDrive() {
 // behind is the one it last reported, already stored.
 func (b *bridge) stopDrive() {
 	b.mu.Lock()
-	h, cancel := b.helper, b.driveCancel
+	h, cancel, started := b.helper, b.driveCancel, b.driveStarted
 	b.helper, b.driveCancel = nil, nil
 	b.driveStarting = false
 	b.driveRun++
@@ -584,6 +600,15 @@ func (b *bridge) stopDrive() {
 
 	if cancel != nil {
 		cancel()
+	}
+
+	// A start under way closes its helper when it sees it lost; wait for
+	// that, so whatever starts next is the only one on the session.
+	if started != nil {
+		select {
+		case <-started:
+		case <-time.After(15 * time.Second):
+		}
 	}
 
 	if h != nil {
