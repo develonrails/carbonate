@@ -104,17 +104,20 @@ const quietLogger = (name: string) => ({
     },
 });
 
+// state holds what main needs to reach after connect.
+const state: { apiClient?: ApiClient; entitiesCache?: MemoryCache<string> } = {};
+
 function connect(session: Session) {
     CryptoApi.init({});
     CryptoProxy.setEndpoint(new CryptoApi(), (endpoint) => endpoint.clearKeyStore());
 
     const credentials = new Credentials(session);
-    const apiClient = new ApiClient({
+    const apiClient = (state.apiClient = new ApiClient({
         baseUrl: API_HOST,
         appVersion: session.appVersion,
         credentials,
         logger: quietLogger('account'),
-    });
+    }));
     const accountApi = new AccountApi(apiClient);
     const addresses = new Addresses(accountApi, credentials, CryptoProxy, quietLogger('addresses'));
     const srp = new Srp(accountApi, { computeKeyPassword, generateKeySalt, getRandomSrpVerifier, getSrp });
@@ -132,7 +135,7 @@ function connect(session: Session) {
     return new ProtonDriveClient({
         config: { baseUrl: API_HOST, clientUid: randomUUID() },
         httpClient: { fetchJson: request, fetchBlob: request },
-        entitiesCache: new MemoryCache(),
+        entitiesCache: (state.entitiesCache = new MemoryCache()),
         cryptoCache: new MemoryCache(),
         account: addresses,
         openPGPCryptoModule: new OpenPGPCryptoWithCryptoProxy(CryptoProxy),
@@ -151,10 +154,24 @@ async function main() {
     }
 
     const lines = createInterface({ input: process.stdin });
-    const first = await new Promise<string>((resolve, reject) => {
-        lines.once('line', resolve);
-        lines.once('close', () => reject(new Error('stdin closed before the session arrived')));
+
+    // carbonate holds stdin open for as long as it wants the helper — while
+    // it starts, too. Asked to go, it goes, after letting a token refresh in
+    // flight finish: its new token has to reach carbonate.
+    lines.on('close', () => {
+        rmSync(socket, { force: true });
+
+        const refreshing = state.apiClient?.refreshing();
+        const quit = () => process.exit(0);
+        if (refreshing) {
+            refreshing.finally(quit);
+            setTimeout(quit, 3_000).unref();
+        } else {
+            quit();
+        }
     });
+
+    const first = await new Promise<string>((resolve) => lines.once('line', resolve));
 
     const session = JSON.parse(first) as Session;
     const sdk = connect(session);
@@ -183,6 +200,10 @@ async function main() {
             everything() {
                 content.forgetAll();
                 tree.refreshAll();
+
+                // The SDK's own cache answers listings with what it knew;
+                // after a full refresh, or a gap, it may know wrong.
+                void state.entitiesCache?.clear();
             },
         },
         log,
@@ -192,12 +213,6 @@ async function main() {
     setInterval(() => changes.idle(), IDLE_CHECK_MS).unref();
 
     serve({ tree, content, downloads: sdk, touch: () => changes.touch(), log }, socket, () => emit({ event: 'ready' }));
-
-    // carbonate holds stdin open for as long as it wants the helper.
-    lines.on('close', () => {
-        rmSync(socket, { force: true });
-        process.exit(0);
-    });
 }
 
 main().catch((error) => {

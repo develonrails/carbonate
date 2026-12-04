@@ -6,6 +6,18 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { CHUNK, type Content, end, type FileRef, type Reader } from './content.ts';
 import type { Entry, Tree } from './tree.ts';
 
+// A read from the start goes chunk by chunk — the first byte quickly, the
+// start of the file cached for the seek back a player makes — until this much
+// has gone out in order. By then it is a copy, and the rest comes through the
+// SDK's whole-file download: twenty blocks to a metadata request instead of
+// one, and the manifest's signature checked.
+export const SWITCH_AFTER = 8 * CHUNK;
+
+// A revision the seekable route cannot read can only be read from its start,
+// skipping what comes before the offset. Beyond this, that is refused rather
+// than downloading a large file up to the seek on every seek.
+export const MAX_SKIP = 64 * CHUNK;
+
 // What a whole-file read needs from the SDK.
 export interface WholeDownloads {
     getFileDownloader(
@@ -38,7 +50,7 @@ function gone(res: ServerResponse) {
 
 // write waits until the data is handed on, or until the client is gone —
 // "drain" never comes on a connection that closed, and waiting for it alone
-// would hold the reader, and its download slot, forever.
+// would hold a download slot forever.
 function write(res: ServerResponse, data: Uint8Array): Promise<void> {
     if (gone(res) || res.write(data)) {
         return Promise.resolve();
@@ -60,32 +72,58 @@ function fileRef(entry: Entry): FileRef {
     return { uid: entry.uid, revision: entry.revision ?? 'current', size: entry.size };
 }
 
-// serveWhole streams a file from its start through the SDK's own download,
-// which fetches its blocks twenty to a request and checks the signature of
-// the whole manifest. skip drops bytes from the start, for the rare revision
-// the seekable route cannot read. Leaving early aborts the download, which is
-// what gives its slot back.
-async function serveWhole(deps: Deps, entry: Entry, skip: number, res: ServerResponse) {
+// begin sends the headers, once.
+function begin(res: ServerResponse) {
+    if (!res.headersSent) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    }
+}
+
+// serveWhole streams a file from skip onwards through the SDK's own download.
+// The last bytes are held back until the download's completion confirms the
+// manifest's signature: if it does not, the connection is cut short instead,
+// so the client sees a failed read rather than a file that looks whole.
+async function serveWhole(deps: Deps, entry: Entry, skip: number, res: ServerResponse, signal: AbortSignal) {
+    await deps.content.slots.acquire(signal);
+
     const controller = new AbortController();
-    res.on('close', () => controller.abort());
+    const abort = () => controller.abort();
+    signal.addEventListener('abort', abort, { once: true });
+
+    let held: Uint8Array | undefined;
 
     try {
         const downloader = await deps.downloads.getFileDownloader(entry.uid, controller.signal);
 
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        begin(res);
 
-        let skipped = 0;
+        let position = 0;
         const sink = new WritableStream<Uint8Array>({
             write: async (chunk) => {
-                if (skipped < skip) {
-                    const drop = Math.min(skip - skipped, chunk.byteLength);
-                    skipped += drop;
-                    chunk = chunk.subarray(drop);
+                const start = position;
+                position += chunk.byteLength;
+
+                if (position <= skip) {
+                    return;
                 }
 
-                if (chunk.byteLength) {
-                    await write(res, chunk);
+                if (start < skip) {
+                    chunk = chunk.subarray(skip - start);
                 }
+
+                // Whatever reaches the claimed end waits for the signature.
+                if (position >= entry.size) {
+                    held = held ? concat(held, chunk) : chunk;
+
+                    return;
+                }
+
+                if (held) {
+                    await write(res, held);
+                    held = undefined;
+                }
+
+                await write(res, chunk);
 
                 if (gone(res)) {
                     throw new Error('the client went away');
@@ -94,44 +132,73 @@ async function serveWhole(deps: Deps, entry: Entry, skip: number, res: ServerRes
         });
 
         await downloader.downloadToStream(sink).completion();
+
+        if (held && !gone(res)) {
+            await write(res, held);
+        }
+
+        if (!gone(res)) {
+            res.end();
+        }
     } catch (error) {
-        if (!controller.signal.aborted) {
+        if (!signal.aborted) {
+            // Verification failed, or the download did: cut the response
+            // short so that it reads as the failure it is.
+            res.destroy();
             throw error;
         }
     } finally {
+        signal.removeEventListener('abort', abort);
         controller.abort();
-    }
-
-    if (!gone(res)) {
-        res.end();
+        deps.content.slots.release();
     }
 }
 
+function concat(a: Uint8Array, b: Uint8Array) {
+    const out = new Uint8Array(a.byteLength + b.byteLength);
+    out.set(a);
+    out.set(b, a.byteLength);
+
+    return out;
+}
+
 // serveFrom streams a file from offset in aligned chunks, from the cache where
-// it can, through a seekable reader where it must.
-async function serveFrom(deps: Deps, entry: Entry, offset: number, res: ServerResponse) {
+// it can, through a seekable reader where it must. A read from the start
+// hands over to serveWhole once it has shown itself to be a copy.
+async function serveFrom(deps: Deps, entry: Entry, offset: number, res: ServerResponse, signal: AbortSignal) {
     const file = fileRef(entry);
     let reader: Reader | undefined;
-    const take = async () => (reader ??= await deps.content.readers.take(file));
+    const take = async () => (reader ??= await deps.content.readers.take(file, signal));
 
     let failed = false;
-    let first = true;
+    let sent = 0;
+    let handOver = false;
 
     try {
         for (let index = Math.floor(offset / CHUNK); !gone(res); index++) {
             const chunk = await deps.content.chunk(file, index, take);
+            const start = index * CHUNK;
 
-            if (first) {
-                res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-                first = false;
-            }
+            begin(res);
 
-            const from = index === Math.floor(offset / CHUNK) ? offset - index * CHUNK : 0;
+            const from = index === Math.floor(offset / CHUNK) ? offset - start : 0;
             if (from < chunk.byteLength) {
                 await write(res, chunk.subarray(from));
+                sent += chunk.byteLength - from;
             }
 
             if (chunk.byteLength < CHUNK) {
+                // The real end, before the claimed one: what an old upload
+                // without a claimed size reports is its encrypted size.
+                if (start + chunk.byteLength < entry.size) {
+                    entry.size = start + chunk.byteLength;
+                }
+
+                break;
+            }
+
+            if (offset === 0 && sent >= SWITCH_AFTER && entry.size - sent > SWITCH_AFTER) {
+                handOver = true;
                 break;
             }
         }
@@ -147,6 +214,10 @@ async function serveFrom(deps: Deps, entry: Entry, offset: number, res: ServerRe
                 deps.content.readers.give(file, reader);
             }
         }
+    }
+
+    if (handOver && !gone(res)) {
+        return serveWhole(deps, entry, sent, res, signal);
     }
 
     if (!gone(res)) {
@@ -195,17 +266,24 @@ async function handle(deps: Deps, req: IncomingMessage, res: ServerResponse) {
                 return json(res, 400, { error: 'bad offset' });
             }
 
-            // From the start, the whole file is wanted — a copy, a viewer
-            // opening it. Anywhere else is a seek.
-            if (offset === 0) {
-                return serveWhole(deps, entry, 0, res);
-            }
+            // Aborted when the client goes, so that a request still waiting
+            // for a download slot stops waiting.
+            const client = new AbortController();
+            res.on('close', () => client.abort());
 
             try {
-                return await serveFrom(deps, entry, offset, res);
+                return await serveFrom(deps, entry, offset, res, client.signal);
             } catch (error) {
                 if (seekableUnsupported(error) && !res.headersSent) {
-                    return serveWhole(deps, entry, offset, res);
+                    if (offset > MAX_SKIP) {
+                        return json(res, 416, { error: 'this file was uploaded by an older app, and can only be read from near its start' });
+                    }
+
+                    return serveWhole(deps, entry, offset, res, client.signal);
+                }
+
+                if (client.signal.aborted) {
+                    return;
                 }
 
                 throw error;

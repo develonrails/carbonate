@@ -11,6 +11,11 @@ export const IDLE_PAUSE_MS = 5 * 60_000;
 // A poll this soon after a catch-up has nothing to add.
 const POLL_AFTER_CATCH_UP_MS = 5_000;
 
+// A request after an idle pause waits this long at most for the catch-up.
+// Offline, the SDK retries for much longer; the files are better served a
+// little stale than not at all.
+export const CATCH_UP_WAIT_MS = 5_000;
+
 // What following changes needs from the SDK.
 export interface EventSource {
     getEventScheduler(callback: (scope: string) => Promise<void>): Promise<{
@@ -40,8 +45,14 @@ export class Changes {
     private scheduler?: { addScope(scope: string): void; removeScope(scope: string): void };
     private lastEventId?: string;
     private catchingUp?: Promise<void>;
+    private resuming?: Promise<void>;
     private caughtUpAt = 0;
     private lastUse: number;
+
+    // missed is set when a catch-up failed before the first event was ever
+    // seen. The next one only fast-forwards, past whatever happened in the
+    // gap — so everything is dropped instead.
+    private missed = false;
 
     paused = false;
 
@@ -91,6 +102,10 @@ export class Changes {
             }
         } catch (error) {
             // The next poll tries again from the same event.
+            if (this.lastEventId === undefined) {
+                this.missed = true;
+            }
+
             this.log('events', error);
         }
     }
@@ -107,23 +122,38 @@ export class Changes {
         // a full refresh, or the tree going away.
         // Compared as a string: the enum is the SDK's, and this file is also
         // run by Node directly in tests, which cannot strip an enum import.
-        if (String(event.type) !== 'fast_forward') {
+        if (String(event.type) !== 'fast_forward' || this.missed) {
+            this.missed = false;
             this.handler.everything();
         }
     }
 
     // touch is called for every request. After an idle pause it catches up
     // before the request is answered, then resumes following.
+    //
+    // Every request that arrives while that runs waits for it too, not only
+    // the first — and none waits longer than CATCH_UP_WAIT_MS.
     async touch() {
         this.lastUse = this.now();
 
-        if (!this.paused) {
-            return;
+        if (this.paused) {
+            this.paused = false;
+            this.resuming = this.catchUp().finally(() => {
+                this.resuming = undefined;
+                this.scheduler?.addScope(this.scope);
+            });
         }
 
-        this.paused = false;
-        await this.catchUp();
-        this.scheduler?.addScope(this.scope);
+        if (this.resuming) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeout = new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, CATCH_UP_WAIT_MS);
+                timer.unref?.();
+            });
+
+            await Promise.race([this.resuming, timeout]);
+            clearTimeout(timer);
+        }
     }
 
     // idle pauses following once nothing has asked for a while. Called on a

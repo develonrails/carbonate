@@ -34,6 +34,34 @@ export function validName(name: string): boolean {
     return name !== '' && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\0');
 }
 
+// The size and time a file claims come from whoever uploaded it, encrypted
+// where Proton cannot check them — in a shared folder, from anyone who can
+// edit it. A size of 1.5 or 1e300, or the year 275760, would make carbonate
+// refuse the whole listing. What cannot be a size or a time is not used.
+function size(...candidates: Array<number | undefined>): number {
+    for (const n of candidates) {
+        if (n !== undefined && Number.isSafeInteger(n) && n >= 0) {
+            return n;
+        }
+    }
+
+    return 0;
+}
+
+const EARLIEST = Date.UTC(1, 0, 1);
+const LATEST = Date.UTC(9999, 11, 31);
+
+function time(...candidates: Array<Date | undefined>): string {
+    for (const d of candidates) {
+        const t = d?.getTime();
+        if (t !== undefined && Number.isFinite(t) && t >= EARLIEST && t <= LATEST) {
+            return new Date(t).toISOString();
+        }
+    }
+
+    return new Date(0).toISOString();
+}
+
 export function toEntry(node: NodeEntity, name: string): Entry {
     const folder = node.type === 'folder';
     const revision = node.activeRevision;
@@ -44,10 +72,11 @@ export function toEntry(node: NodeEntity, name: string): Entry {
         type: folder ? 'folder' : 'file',
         // The claimed size is the plaintext one. What the server stores is
         // encrypted and larger, so it is only a fallback.
-        size: folder ? 0 : (revision?.claimedSize ?? node.totalStorageSize ?? 0),
-        mtime: (
-            (folder ? node.folder?.claimedModificationTime : revision?.claimedModificationTime) ?? node.modificationTime
-        ).toISOString(),
+        size: folder ? 0 : size(revision?.claimedSize, node.totalStorageSize),
+        mtime: time(
+            folder ? node.folder?.claimedModificationTime : revision?.claimedModificationTime,
+            node.modificationTime,
+        ),
         mime: folder ? undefined : node.mediaType,
         revision: folder ? undefined : revision?.uid,
     };

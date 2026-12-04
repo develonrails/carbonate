@@ -40,6 +40,10 @@ export class ApiClient {
                 Object.entries(requestHeaders).filter((entry): entry is [string, string] => entry[1] !== undefined),
             ),
             timeout: DEFAULT_TIMEOUT_MS,
+            // carbonate: the SDK retries, with backoff and Retry-After, around
+            // every request it makes; ky retrying inside each of those
+            // attempts multiplied them. One layer of retries is enough.
+            retry: 0,
         };
         const afterResponseHooks = options.afterResponseHooks ?? [];
         this.authenticatedClientBase = ky.create({
@@ -106,6 +110,12 @@ export class ApiClient {
 
             return this.authenticatedClient(request, { ...options, headers });
         };
+    }
+
+    // carbonate: the refresh in flight, if any, so that the helper can let it
+    // finish — and report the new token — before it exits.
+    refreshing(): Promise<boolean> | null {
+        return this.activeRefreshPromise;
     }
 
     async refreshSessionIfPossible(rejectedAccessToken?: string): Promise<boolean> {

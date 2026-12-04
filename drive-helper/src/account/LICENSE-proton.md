@@ -19,3 +19,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+---
+
+Changed by carbonate, marked `carbonate:` in the code: `apiClient.ts` turns
+off ky's own retries (the SDK retries around every request already) and
+exposes the token refresh in flight, so the helper can wait for it to finish
+before it exits.

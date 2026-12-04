@@ -11,10 +11,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { Changes, IDLE_PAUSE_MS } from '../src/changes.ts';
-import { CHUNK, ChunkCache, Content, Readers, type FileRef } from '../src/content.ts';
+import { CHUNK, ChunkCache, Content, Readers, Slots, type FileRef } from '../src/content.ts';
 import { limit } from '../src/limit.ts';
-import { serve } from '../src/serve.ts';
-import { LISTING_MAX_AGE_MS, Tree, validName } from '../src/tree.ts';
+import { serve, SWITCH_AFTER } from '../src/serve.ts';
+import { LISTING_MAX_AGE_MS, toEntry, Tree, validName } from '../src/tree.ts';
 
 // --- a fake Drive --------------------------------------------------------
 
@@ -60,8 +60,8 @@ function bytes(n: number) {
 
 // fakeDownloads counts what the SDK would count: slots taken, and slots given
 // back — which only an abort does.
-function fakeDownloads(data: Uint8Array, opts: { seekable?: boolean } = {}) {
-    const state = { taken: 0, freed: 0, opened: 0 };
+function fakeDownloads(data: Uint8Array, opts: { seekable?: boolean; delayMs?: number; badSignature?: boolean } = {}) {
+    const state = { taken: 0, freed: 0, opened: 0, whole: 0 };
 
     return {
         state,
@@ -77,9 +77,20 @@ function fakeDownloads(data: Uint8Array, opts: { seekable?: boolean } = {}) {
 
                     state.opened++;
 
-                    return fakeStream(data) as never;
+                    const stream = fakeStream(data);
+                    const read = stream.read;
+                    stream.read = async (n: number) => {
+                        if (opts.delayMs) {
+                            await new Promise((r) => setTimeout(r, opts.delayMs));
+                        }
+
+                        return read(n);
+                    };
+
+                    return stream as never;
                 },
                 downloadToStream(stream: WritableStream<Uint8Array>) {
+                    state.whole++;
                     const done = (async () => {
                         const writer = stream.getWriter();
                         for (let at = 0; at < data.byteLength; at += CHUNK) {
@@ -88,6 +99,11 @@ function fakeDownloads(data: Uint8Array, opts: { seekable?: boolean } = {}) {
                             }
 
                             await writer.write(data.subarray(at, at + CHUNK));
+                        }
+
+                        // The manifest is checked once every block is in.
+                        if (opts.badSignature) {
+                            throw new Error('manifest signature verification failed');
                         }
 
                         await writer.close();
@@ -233,7 +249,7 @@ test('a reader that reached the end is never reused', async () => {
 
 test('the idle pool is small, and what leaves it gives its slot back', async () => {
     const downloads = fakeDownloads(bytes(CHUNK * 3));
-    const readers = new Readers(downloads, 30_000, 2);
+    const readers = new Readers(downloads, new Slots(), 30_000, 2);
 
     for (const revision of ['a', 'b', 'c', 'd']) {
         const f = file(CHUNK * 3, revision);
@@ -316,8 +332,8 @@ test('following changes pauses when idle and catches up before answering', async
 
 // --- serving ------------------------------------------------------------------
 
-function startServer(data: Uint8Array) {
-    const downloads = fakeDownloads(data);
+function startServer(data: Uint8Array, opts: Parameters<typeof fakeDownloads>[1] = {}) {
+    const downloads = fakeDownloads(data, opts);
     const content = new Content(downloads);
     const entry = { uid: 'node', name: 'f', type: 'file' as const, size: data.byteLength, mtime: '', revision: 'r1' };
     const tree = { resolve: async () => entry, list: async () => new Map() } as unknown as Tree;
@@ -345,6 +361,10 @@ function get(socket: string, path: string, take?: number): Promise<Buffer> {
                 }
             });
             res.on('end', () => resolve(Buffer.concat(parts)));
+
+            // A response cut short on purpose ends here, with what came.
+            res.on('error', () => {});
+            res.on('close', () => resolve(Buffer.concat(parts)));
         });
 
         req.on('error', (error) => (take === undefined ? reject(error) : undefined));
@@ -398,4 +418,179 @@ test('a whole file comes back whole, and a bad offset is refused', async () => {
     } finally {
         server.close();
     }
+});
+
+test('a size or time no file can have is not passed on', () => {
+    for (const [claimedSize, want] of [[1.5, 7], [1e300, 7], [-3, 7], [42, 42]] as const) {
+        const entry = toEntry(
+            {
+                uid: 'f',
+                type: 'file',
+                modificationTime: new Date(Date.UTC(2026, 0, 1)),
+                totalStorageSize: 7,
+                activeRevision: { uid: 'r', claimedSize, claimedModificationTime: new Date(8.64e15) },
+            } as never,
+            'f',
+        );
+
+        assert.equal(entry.size, want, `claimed ${claimedSize}`);
+        assert.equal(entry.mtime, '2026-01-01T00:00:00.000Z', 'the year 275760 is not a time');
+    }
+});
+
+// --- what the second review found --------------------------------------------
+
+test('slots: an idle reader is pushed out before anything waits, and a waiter can give up', async () => {
+    const slots = new Slots(1);
+    let evicted = 0;
+    slots.evict = () => {
+        if (evicted) {
+            return false;
+        }
+
+        evicted++;
+        slots.release();
+
+        return true;
+    };
+
+    await slots.acquire();
+    await slots.acquire(); // pushed out the "idle reader" holding the first
+    assert.equal(evicted, 1);
+
+    const gone = new AbortController();
+    const waiting = slots.acquire(gone.signal);
+    gone.abort();
+    await assert.rejects(waiting);
+
+    slots.release();
+    assert.equal(slots.inUse, 0, 'the abandoned wait took nothing');
+});
+
+test('nine reads at once all finish: nothing waits on what it holds', async () => {
+    const data = bytes(CHUNK * 4 + 11);
+    const { downloads, content, socket, server } = startServer(data, { delayMs: 5 });
+
+    try {
+        await new Promise((r) => server.once('listening', r));
+
+        const reads = Array.from({ length: 9 }, (_, i) => get(socket, `/read?path=/f&offset=${1 + i}`));
+        const results = await Promise.race([
+            Promise.all(reads),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('reads hung')), 10_000)),
+        ]);
+
+        results.forEach((got, i) => assert.equal(got.byteLength, data.byteLength - 1 - i, `read ${i}`));
+
+        content.readers.dropAll();
+        assert.equal(content.slots.inUse, 0, 'every slot back');
+        assert.equal(downloads.state.taken, downloads.state.freed);
+    } finally {
+        server.close();
+    }
+});
+
+test('a read from the start begins in chunks, then hands over to the whole-file download', async () => {
+    const data = bytes(SWITCH_AFTER * 3 + 5);
+    const { downloads, content, socket, server } = startServer(data);
+
+    try {
+        await new Promise((r) => server.once('listening', r));
+
+        const got = await get(socket, '/read?path=/f&offset=0');
+        assert.deepEqual(new Uint8Array(got), data);
+        assert.equal(downloads.state.whole, 1, 'handed over once');
+        assert.ok(content.cache.get('node@r1', 0), 'the start was cached on the way');
+    } finally {
+        server.close();
+    }
+});
+
+test('a file whose signature fails is cut short, not served whole', async () => {
+    const data = bytes(SWITCH_AFTER * 3 + 5);
+    const { socket, server } = startServer(data, { badSignature: true });
+
+    try {
+        await new Promise((r) => server.once('listening', r));
+
+        const got = await get(socket, '/read?path=/f&offset=0').catch(() => Buffer.alloc(0));
+        assert.ok(got.byteLength < data.byteLength, `${got.byteLength} of ${data.byteLength} bytes came through`);
+    } finally {
+        server.close();
+    }
+});
+
+test('after a pause, every request waits for the catch-up, not only the first', async () => {
+    let now = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let applied = false;
+    let events: unknown[] = [{ type: 'fast_forward', eventId: 'e1' }];
+
+    const changes = new Changes(
+        {
+            async getEventScheduler() {
+                return { addScope() {}, removeScope() {} };
+            },
+            async *iterateEvents() {
+                const batch = events;
+                events = [];
+                if (batch.length && (batch[0] as { eventId: string }).eventId === 'e2') {
+                    await gate;
+                }
+
+                yield* batch as never[];
+            },
+        },
+        'vol',
+        { node: () => (applied = true), everything: () => {} },
+        () => {},
+        () => now,
+    );
+
+    await changes.start();
+    await changes.catchUp();
+    now += IDLE_PAUSE_MS + 1;
+    changes.idle();
+
+    events = [{ type: 'node_updated', nodeUid: 'f', eventId: 'e2' }];
+    const first = changes.touch();
+    const second = changes.touch();
+
+    let secondDone = false;
+    void second.then(() => (secondDone = true));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(secondDone, false, 'the second request did not run ahead of the catch-up');
+
+    release();
+    await Promise.all([first, second]);
+    assert.equal(applied, true);
+});
+
+test('a first catch-up that failed makes the next fast-forward drop everything', async () => {
+    let fail = true;
+    const dropped: string[] = [];
+
+    const changes = new Changes(
+        {
+            async getEventScheduler() {
+                return { addScope() {}, removeScope() {} };
+            },
+            async *iterateEvents() {
+                if (fail) {
+                    fail = false;
+                    throw new Error('offline');
+                }
+
+                yield { type: 'fast_forward', eventId: 'e9' } as never;
+            },
+        },
+        'vol',
+        { node: () => {}, everything: () => dropped.push('*') },
+        () => {},
+    );
+
+    await changes.catchUp();
+    await changes.catchUp();
+    assert.deepEqual(dropped, ['*'], 'what happened in the gap is not trusted');
 });
