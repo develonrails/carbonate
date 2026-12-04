@@ -65,6 +65,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
+          # Node runs the tests' TypeScript itself, which needs 23.6 or later.
           node-version: 24
 
       - name: Install, check and build
@@ -72,6 +73,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run check
+          npm test
           npm run build
 
       - name: Flatpak sources follow the lockfile
