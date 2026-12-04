@@ -441,9 +441,14 @@ func (u *ui) installActions() {
 	quit := gio.NewSimpleAction("quit", nil)
 	quit.ConnectActivate(func(*glibv2.Variant) {
 		// Stop serving before going, rather than leaving the session locked
-		// by a process that is on its way out.
-		u.bridge.stop()
-		u.app.Quit()
+		// by a process that is on its way out — off GTK's thread, so the
+		// window does not freeze on the way; the application stays alive
+		// until the quit comes back round.
+		go func() {
+			u.bridge.stop()
+
+			glib.IdleAdd(func() { u.app.Quit() })
+		}()
 	})
 	u.app.AddAction(quit)
 
@@ -630,9 +635,12 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 					u.applyShowInFiles(false, false, nil)
 				}
 
-				u.bridge.forgetAll()
+				// forgetAll stops the bridge, which waits on the helper.
+				go func() {
+					u.bridge.forgetAll()
 
-				u.showServing(u.homePage(false))
+					glib.IdleAdd(func() { u.showServing(u.homePage(false)) })
+				}()
 			}
 		})
 
@@ -726,11 +734,24 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 		}()
 	}
 
+	// stop can take a while: the helper is given time to leave on its own —
+	// a start under way up to 15 s, then the helper itself — and none of that
+	// may happen on GTK's thread, which would leave the window frozen for as
+	// long as it lasts.
 	stop := func() {
-		u.bridge.stop()
-		setPower(false, "Stopped")
-		address.SetSensitive(true)
-		u.watch.SetSensitive(true)
+		power.SetSensitive(false)
+		power.SetSubtitle("Stopping…")
+
+		go func() {
+			u.bridge.stop()
+
+			glib.IdleAdd(func() {
+				power.SetSensitive(true)
+				setPower(false, "Stopped")
+				address.SetSensitive(true)
+				u.watch.SetSensitive(true)
+			})
+		}()
 	}
 
 	power.ConnectAfter("notify::active", func() {
