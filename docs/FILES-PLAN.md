@@ -310,6 +310,57 @@ security and one on efficiency, led to these changes:
   forked session that turns out unusable is signed out. The sign-in link is
   taken off the clipboard. Helper output is read to the end before `Wait`.
 
+**Second review, same day**, on the whole PR again, with tests written to
+break it:
+
+- **Slots.** The helper now counts the SDK's five download slots itself
+  (`Slots`), idle readers included. Its old read limiter took a permit
+  before waiting for an SDK slot: five streams mid-file and four newcomers
+  waited on each other for good. Now:
+  - an idle reader is pushed out before anything new waits;
+  - a wait ends when the client goes;
+  - the idle pool is 2 readers for 10 s.
+- **Reading from the start.** Chunked at first, so the first byte arrives
+  quickly and the start is cached. After 8 MiB read in order the read hands
+  over to `downloadToStream`. `downloadToStream` alone would fetch 10
+  blocks (~40 MiB) before the first byte. It also has an SDK bug: a failed
+  author-key lookup in `getRevisionKeys` leaks a slot. By the time the
+  handover happens, the seekable reads have already fetched those keys
+  successfully, and they are cached.
+- **The manifest signature.** The last bytes of a whole-file download are
+  held back until it is verified. If it fails, the response is cut short.
+- **After an idle pause**, every request waits for the catch-up, for at
+  most 5 s. A failed first catch-up makes the next fast-forward drop
+  everything, including the SDK's entity cache.
+- **The helper on stdin.** It leaves as soon as stdin closes, even while
+  starting, and lets a token refresh in flight finish first. ky's retries
+  are off, because the SDK retries already (vendored `apiClient.ts`, marked
+  `carbonate:`). `stopDrive` waits for a start under way.
+- **Uploader metadata.** Claimed sizes and times that cannot be real are
+  not used. A file whose real end comes before its claimed size gets its
+  size corrected. Older revisions that cannot seek are read from the start
+  only up to 64 MiB.
+- **POST** is refused on the root, and every response from the root carries
+  `nosniff` and the sandbox CSP.
+- **The sidebar bookmark** signs in as `proton-drive` with a password
+  derived from the bridge password (HMAC). It opens files only, not
+  `/caldav/` or `/carddav/`, and the bridge password cannot be recovered
+  from it. GVfs hands a stored password to anything that asks it to mount
+  the address, and the bridge password would also open the calendars and
+  decrypt the stored sessions.
+- **Small fixes.** The bookmarks file keeps its permissions, and CI runs with
+  `contents: read`.
+
+**Known and accepted:**
+
+- **The helper is not fully contained.** It keeps the network and holds the
+  Drive session and the salted key password. It needs both to reach Proton.
+  The sandbox stops it from reaching anything else.
+- **The keyring transfer is plain.** The password for GVfs goes to the
+  Secret Service over a `plain` session, on the user's own session bus.
+  go-keyring does the same.
+- **The SDK's `MemoryCache` grows** with what is browsed in a session.
+
 **Next: phase 2, writing**, on the test account only:
 
 - PUT, for a new file and for a new revision;
