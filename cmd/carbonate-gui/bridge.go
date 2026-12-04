@@ -616,13 +616,29 @@ func (b *bridge) stopDrive() {
 	}
 }
 
+// setOnDriveProblem says where Drive's troubles should be shown. Called from
+// GTK's thread while the bridge's own goroutines may be reading it.
+func (b *bridge) setOnDriveProblem(f func(string)) {
+	b.mu.Lock()
+	b.onDriveProblem = f
+	b.mu.Unlock()
+}
+
+// driveProblem is called from the goroutine that hit the trouble — a start,
+// a sign-out, the helper's watcher — while start() may be writing both of
+// these under the lock, so they are read under it too. Neither is called with
+// it held: the window's end of onDriveProblem hands over to GTK's thread.
 func (b *bridge) driveProblem(message string) {
-	if b.activity != nil {
-		fmt.Fprintf(b.activity, "Drive: %s\n", message)
+	b.mu.Lock()
+	activity, notify := b.activity, b.onDriveProblem
+	b.mu.Unlock()
+
+	if activity != nil {
+		fmt.Fprintf(activity, "Drive: %s\n", message)
 	}
 
-	if b.onDriveProblem != nil {
-		b.onDriveProblem(message)
+	if notify != nil {
+		notify(message)
 	}
 }
 

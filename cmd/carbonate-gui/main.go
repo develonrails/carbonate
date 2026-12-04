@@ -191,13 +191,13 @@ func newUI(app *adw.Application, background bool) *ui {
 
 	// Drive can stop on its own — Proton ending the session, the helper
 	// failing — and its row is where that has to show.
-	u.bridge.onDriveProblem = func(message string) {
+	u.bridge.setOnDriveProblem(func(message string) {
 		glib.IdleAdd(func() {
 			if row := u.services[proton.Drive]; row != nil {
 				row.render(message)
 			}
 		})
-	}
+	})
 
 	// Closing the window is not always quitting. Someone who asked for the
 	// bridge to keep serving means the button to mean "put it away", and a
