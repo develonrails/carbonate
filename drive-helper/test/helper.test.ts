@@ -567,6 +567,57 @@ test('after a pause, every request waits for the catch-up, not only the first', 
     assert.equal(applied, true);
 });
 
+test('a catch-up that outlives its pause leaves following paused', async () => {
+    let now = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const scopes: string[] = [];
+
+    const changes = new Changes(
+        {
+            async getEventScheduler() {
+                return {
+                    addScope: (s: string) => scopes.push(`+${s}`),
+                    removeScope: (s: string) => scopes.push(`-${s}`),
+                };
+            },
+            async *iterateEvents() {
+                // Offline, the SDK retries far longer than an idle pause.
+                await gate;
+
+                yield { type: 'fast_forward', eventId: 'e1' } as never;
+            },
+        },
+        'vol',
+        { node: () => {}, everything: () => {} },
+        () => {},
+        () => now,
+    );
+
+    await changes.start();
+    now += IDLE_PAUSE_MS + 1;
+    changes.idle();
+    assert.deepEqual(scopes, ['+vol', '-vol']);
+
+    // One request resumes, and then nothing asks again: the idle timer comes
+    // round a second time while the catch-up is still running.
+    const resumed = changes.touch();
+    now += IDLE_PAUSE_MS + 1;
+    changes.idle();
+    assert.equal(changes.paused, true, 'the idle timer paused it again');
+
+    release();
+    await resumed;
+
+    assert.deepEqual(scopes, ['+vol', '-vol'], 'the catch-up did not re-arm the poller');
+    assert.equal(changes.paused, true, 'and it is still pausable');
+
+    // A later request still resumes properly.
+    await changes.touch();
+    assert.deepEqual(scopes, ['+vol', '-vol', '+vol']);
+    assert.equal(changes.paused, false);
+});
+
 test('a first catch-up that failed makes the next fast-forward drop everything', async () => {
     let fail = true;
     const dropped: string[] = [];

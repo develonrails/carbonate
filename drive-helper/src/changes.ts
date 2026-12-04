@@ -49,6 +49,11 @@ export class Changes {
     private caughtUpAt = 0;
     private lastUse: number;
 
+    // following is whether the scope is on the scheduler right now. paused is
+    // not the same thing: between a pause and the end of the catch-up that
+    // resumes it, nothing is being followed although paused is already false.
+    private following = false;
+
     // missed is set when a catch-up failed before the first event was ever
     // seen. The next one only fast-forwards, past whatever happened in the
     // gap — so everything is dropped instead.
@@ -77,7 +82,24 @@ export class Changes {
                 await this.catchUp();
             }
         });
-        this.scheduler.addScope(this.scope);
+        this.follow();
+    }
+
+    // follow and unfollow put the scope on the scheduler and take it off,
+    // each at most once — removing a scope that was never added, or adding
+    // one twice, is not the scheduler's contract.
+    private follow() {
+        if (!this.following && this.scheduler) {
+            this.scheduler.addScope(this.scope);
+            this.following = true;
+        }
+    }
+
+    private unfollow() {
+        if (this.following && this.scheduler) {
+            this.scheduler.removeScope(this.scope);
+            this.following = false;
+        }
     }
 
     // catchUp applies whatever changed since the last event seen. Only one
@@ -138,10 +160,21 @@ export class Changes {
 
         if (this.paused) {
             this.paused = false;
-            this.resuming = this.catchUp().finally(() => {
-                this.resuming = undefined;
-                this.scheduler?.addScope(this.scope);
-            });
+
+            const resuming = (this.resuming = this.catchUp().finally(() => {
+                if (this.resuming === resuming) {
+                    this.resuming = undefined;
+                }
+
+                // A catch-up can outlive the pause it resumed from: offline,
+                // the SDK retries for minutes, and the idle timer pauses
+                // again in the meantime. Re-arming the poller here would
+                // leave it running with paused still set — and idle(), which
+                // only acts while running, could never stop it again.
+                if (!this.paused) {
+                    this.follow();
+                }
+            }));
         }
 
         if (this.resuming) {
@@ -160,7 +193,7 @@ export class Changes {
     // timer.
     idle() {
         if (!this.paused && this.scheduler && this.now() - this.lastUse > IDLE_PAUSE_MS) {
-            this.scheduler.removeScope(this.scope);
+            this.unfollow();
             this.paused = true;
         }
     }
