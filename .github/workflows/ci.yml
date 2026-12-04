@@ -54,6 +54,31 @@ jobs:
       - name: Test the GUI
         run: CGO_ENABLED=1 go test -tags gtk ./cmd/carbonate-gui
 
+  # The Drive helper is TypeScript, which esbuild bundles without checking.
+  # The type check is what catches a change in Proton's SDK that the bundle
+  # would carry along until someone opened Drive. The Flatpak's list of npm
+  # packages has to follow the lockfile, or its offline build falls over.
+  drive-helper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install, check and build
+        working-directory: drive-helper
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm run build
+
+      - name: Flatpak sources follow the lockfile
+        run: |
+          python3 build/flatpak/node-sources.py
+          git diff --exit-code build/flatpak/drive-helper-sources.json
+
   # The Flatpak is how most people will actually install carbonate, so a
   # manifest that stopped building would be found by a user rather than here.
   #
