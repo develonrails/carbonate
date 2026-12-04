@@ -166,6 +166,9 @@ type ui struct {
 	bridgeGroups []*adw.PreferencesGroup
 	startBridge  func()
 
+	// driveSettings leads to Drive's own page, shown while Drive is connected.
+	driveSettings *adw.PreferencesGroup
+
 	bridgePassword *adw.ActionRow
 	usernameRow    *adw.ActionRow
 	calendarRow    *adw.ActionRow
@@ -185,6 +188,16 @@ func newUI(app *adw.Application, background bool) *ui {
 	u.window.SetIconName(appID)
 
 	u.installActions()
+
+	// Drive can stop on its own — Proton ending the session, the helper
+	// failing — and its row is where that has to show.
+	u.bridge.onDriveProblem = func(message string) {
+		glib.IdleAdd(func() {
+			if row := u.services[proton.Drive]; row != nil {
+				row.render(message)
+			}
+		})
+	}
 
 	// Closing the window is not always quitting. Someone who asked for the
 	// bridge to keep serving means the button to mean "put it away", and a
@@ -324,7 +337,7 @@ func (u *ui) afterUnlock(ctx context.Context, connectErr error, andStart bool) {
 	driveErr := u.bridge.checkDrive(ctx)
 
 	glib.IdleAdd(func() {
-		u.showServing(u.homePage(andStart && connectErr == nil && u.bridge.connected()))
+		u.showServing(u.homePage(andStart && u.bridge.servable()))
 
 		if connectErr != nil {
 			u.services[proton.CalendarContacts].render(friendly(connectErr))
@@ -607,6 +620,10 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 				// Without the bridge password the sessions cannot be opened,
 				// so they cannot be signed out either: they are dropped here
 				// and Proton expires them in time.
+				if u.prefs.ShowInFiles {
+					u.applyShowInFiles(false, false, nil)
+				}
+
 				u.bridge.forgetAll()
 
 				u.showServing(u.homePage(false))
@@ -632,7 +649,7 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 	bridgeGroup.SetTitle("Bridge")
 
 	power := adw.NewSwitchRow()
-	power.SetTitle("Serve calendars and contacts")
+	power.SetTitle("Serve to your apps")
 	power.SetSubtitle("Stopped")
 	bridgeGroup.Add(power)
 
@@ -644,6 +661,10 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 	bridgeGroup.Add(settingsRow)
 
 	prefs.Add(bridgeGroup)
+
+	u.driveSettings = u.driveGroup()
+	prefs.Add(u.driveSettings)
+
 	prefs.Add(u.footnoteGroup())
 
 	u.bridgeGroups = []*adw.PreferencesGroup{bridgeGroup}
@@ -687,6 +708,12 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 				}
 
 				setPower(true, "Running on "+addr)
+
+				// The address, the account or the bridge password may have
+				// changed since the bookmark was made; it follows them.
+				if u.prefs.ShowInFiles && u.bridge.driveAccount() != "" {
+					u.applyShowInFiles(true, false, nil)
+				}
 				address.SetSensitive(false)
 				u.watch.SetSensitive(false)
 			})
@@ -753,7 +780,7 @@ func (u *ui) bridgeSettingsPage() (*adw.NavigationPage, *adw.EntryRow) {
 	// address becomes https://, which then reads as a missing WebDAV endpoint.
 	details.SetDescription("Use your full Proton address and the bridge password. In GNOME Online Accounts, type the http:// yourself.")
 
-	u.usernameRow = copyableRow(u, "Username", u.bridge.account())
+	u.usernameRow = copyableRow(u, "Username", u.bridge.clientAccount())
 	u.bridgePassword = copyableRow(u, "Bridge password", u.bridge.currentPassword())
 	u.calendarRow = copyableRow(u, "Calendar address", "http://"+u.prefs.listenOn()+"/caldav/")
 	u.contactsRow = copyableRow(u, "Contacts address", "http://"+u.prefs.listenOn()+"/carddav/")
@@ -807,17 +834,21 @@ func (u *ui) bridgeSettingsPage() (*adw.NavigationPage, *adw.EntryRow) {
 // starts it when asked: after connecting, after a start at login, after an
 // unlock from the keyring — the only reasons those are worth having.
 func (u *ui) refreshBridge(andStart bool) {
-	connected := u.bridge.connected()
+	servable := u.bridge.servable()
+
+	if u.driveSettings != nil {
+		u.driveSettings.SetVisible(u.bridge.driveAccount() != "")
+	}
 
 	for _, g := range u.bridgeGroups {
-		g.SetVisible(connected)
+		g.SetVisible(servable)
 	}
 
 	if u.usernameRow != nil {
-		u.usernameRow.SetSubtitle(u.bridge.account())
+		u.usernameRow.SetSubtitle(u.bridge.clientAccount())
 	}
 
-	if connected && andStart && u.startBridge != nil {
+	if servable && andStart && u.startBridge != nil {
 		u.startBridge()
 	}
 }

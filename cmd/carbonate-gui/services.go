@@ -41,7 +41,7 @@ func (s *serviceRow) title() string {
 
 func (s *serviceRow) blurb() string {
 	if s.service == proton.Drive {
-		return "Your Proton Drive as a folder in Files. Coming soon."
+		return "Your Proton Drive in Files, through GNOME Online Accounts. Read-only for now."
 	}
 
 	return "For GNOME Calendar, Contacts, Thunderbird and more. Requires a paid Proton Mail plan."
@@ -245,7 +245,13 @@ func (s *serviceRow) connect() {
 
 			s.u.bridgePassword.SetSubtitle(password)
 			s.render("")
-			s.u.refreshBridge(s.service == proton.CalendarContacts)
+			s.u.refreshBridge(true)
+
+			// Connecting Drive is asking to see it: it goes in the sidebar as
+			// Proton Drive straight away, and the menu takes it out again.
+			if s.service == proton.Drive {
+				s.u.applyShowInFiles(true, true, nil)
+			}
 		})
 	}()
 }
@@ -291,6 +297,11 @@ func (s *serviceRow) confirmDisconnect() {
 	dialog.ConnectResponse(func(response string) {
 		if response != "disconnect" {
 			return
+		}
+
+		// A bookmark to a Drive that is gone would open an empty folder.
+		if s.service == proton.Drive && s.u.prefs.ShowInFiles {
+			s.u.applyShowInFiles(false, false, nil)
 		}
 
 		go func() {

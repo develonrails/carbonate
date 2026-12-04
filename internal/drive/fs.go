@@ -1,0 +1,384 @@
+package drive
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/webdav"
+)
+
+// Reserved are the top-level names carbonate's own endpoints answer to. Drive
+// is served from the root of the address so that GNOME Online Accounts finds
+// it with no Files address of its own, which means a folder of the same name
+// at the top of Drive cannot be reached there. It is left out of the listing
+// rather than shown as something that cannot be opened.
+var Reserved = map[string]bool{"caldav": true, "carddav": true, ".well-known": true}
+
+// errReadOnly answers every attempt to change anything. WebDAV reports it as
+// 403 Forbidden, and GNOME Files as "permission denied".
+var errReadOnly = os.ErrPermission
+
+// FS is Drive as a read-only webdav.FileSystem.
+type FS struct {
+	src Source
+
+	// known holds what the last listings said about each path. WebDAV
+	// answers a listing by opening every entry in it one by one; without
+	// this, a folder of a thousand files would be a thousand more questions
+	// to the helper, each with an answer already in hand.
+	mu    sync.Mutex
+	known map[string]knownEntry
+}
+
+type knownEntry struct {
+	e    Entry
+	seen time.Time
+}
+
+// knownFor is how long a listing's answer stands in for asking again. Short,
+// because Drive can change underneath: the helper's own listings follow
+// Proton's events, these follow the helper.
+const knownFor = 5 * time.Second
+
+// NewFS serves src.
+func NewFS(src Source) *FS { return &FS{src: src, known: map[string]knownEntry{}} }
+
+func (f *FS) remember(dir string, entries []Entry) {
+	now := time.Now()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// Old answers are swept as new ones come in, so the map stays the size
+	// of what was recently looked at.
+	for p, k := range f.known {
+		if now.Sub(k.seen) > knownFor {
+			delete(f.known, p)
+		}
+	}
+
+	for _, e := range entries {
+		f.known[path.Join(dir, e.Name)] = knownEntry{e: e, seen: now}
+	}
+}
+
+func (f *FS) recall(p string) (Entry, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	k, ok := f.known[p]
+	if !ok || time.Since(k.seen) > knownFor {
+		return Entry{}, false
+	}
+
+	return k.e, true
+}
+
+func (f *FS) stat(ctx context.Context, p string) (Entry, error) {
+	if e, ok := f.recall(p); ok {
+		return e, nil
+	}
+
+	return f.src.Stat(ctx, p)
+}
+
+func clean(name string) string {
+	return path.Clean("/" + name)
+}
+
+func reserved(name string) bool {
+	top, _, _ := strings.Cut(strings.TrimPrefix(clean(name), "/"), "/")
+
+	return Reserved[top]
+}
+
+func (f *FS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if reserved(name) {
+		return nil, os.ErrNotExist
+	}
+
+	e, err := f.stat(ctx, clean(name))
+	if err != nil {
+		return nil, err
+	}
+
+	if clean(name) == "/" {
+		e.Name = "/"
+	}
+
+	return info{e}, nil
+}
+
+func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
+		return nil, errReadOnly
+	}
+
+	fi, err := f.Stat(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	return &file{fs: f, ctx: context.WithoutCancel(ctx), path: clean(name), info: fi.(info)}, nil
+}
+
+// ReadOnly tells the server to refuse changes before they reach WebDAV, which
+// would otherwise report a refused upload as 404 Not Found.
+func (f *FS) ReadOnly() bool { return true }
+
+func (f *FS) Mkdir(context.Context, string, os.FileMode) error { return errReadOnly }
+func (f *FS) RemoveAll(context.Context, string) error          { return errReadOnly }
+func (f *FS) Rename(context.Context, string, string) error     { return errReadOnly }
+
+// info is an Entry as os.FileInfo.
+type info struct{ e Entry }
+
+func (i info) Name() string       { return i.e.Name }
+func (i info) Size() int64        { return i.e.Size }
+func (i info) ModTime() time.Time { return i.e.Mtime }
+func (i info) IsDir() bool        { return i.e.IsDir() }
+func (i info) Sys() any           { return nil }
+
+func (i info) Mode() fs.FileMode {
+	if i.IsDir() {
+		return fs.ModeDir | 0o555
+	}
+
+	return 0o444
+}
+
+// ContentType saves WebDAV from sniffing the type, which would mean fetching
+// the first bytes of every file in a folder just to list it.
+func (i info) ContentType(context.Context) (string, error) {
+	if i.e.Mime != "" {
+		return i.e.Mime, nil
+	}
+
+	return "application/octet-stream", nil
+}
+
+// file is an open file or folder. Contents are fetched lazily and read as
+// one stream from the current position; a seek elsewhere starts another.
+// GET with Range is one seek and one stream, not a request per 32 KiB.
+type file struct {
+	fs   *FS
+	ctx  context.Context
+	path string
+	info info
+
+	mu     sync.Mutex
+	pos    int64
+	reader io.ReadCloser
+	listed bool
+}
+
+func (f *file) Stat() (os.FileInfo, error) { return f.info, nil }
+
+func (f *file) Write([]byte) (int, error) { return 0, errReadOnly }
+
+func (f *file) Readdir(count int) ([]os.FileInfo, error) {
+	if !f.info.IsDir() {
+		return nil, errors.New("not a folder")
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// One listing per open: WebDAV reads a folder in a single call.
+	if f.listed {
+		if count > 0 {
+			return nil, io.EOF
+		}
+
+		return nil, nil
+	}
+
+	f.listed = true
+
+	entries, err := f.fs.src.List(f.ctx, f.path)
+	if err != nil {
+		return nil, err
+	}
+
+	f.fs.remember(f.path, entries)
+
+	out := make([]os.FileInfo, 0, len(entries))
+	for _, e := range entries {
+		if f.path == "/" && Reserved[e.Name] {
+			continue
+		}
+
+		out = append(out, info{e})
+	}
+
+	return out, nil
+}
+
+func (f *file) Read(p []byte) (int, error) {
+	if f.info.IsDir() {
+		return 0, errors.New("a folder has no contents")
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.pos >= f.info.Size() {
+		return 0, io.EOF
+	}
+
+	if f.reader == nil {
+		r, err := f.fs.src.Read(f.ctx, f.path, f.pos)
+		if err != nil {
+			return 0, err
+		}
+
+		f.reader = r
+	}
+
+	n, err := f.reader.Read(p)
+	f.pos += int64(n)
+
+	return n, err
+}
+
+func (f *file) Seek(offset int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var next int64
+
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = f.pos + offset
+	case io.SeekEnd:
+		next = f.info.Size() + offset
+	}
+
+	if next < 0 {
+		return 0, errors.New("seek before the start of the file")
+	}
+
+	if next != f.pos && f.reader != nil {
+		f.reader.Close()
+		f.reader = nil
+	}
+
+	f.pos = next
+
+	return next, nil
+}
+
+func (f *file) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.reader != nil {
+		err := f.reader.Close()
+		f.reader = nil
+
+		return err
+	}
+
+	return nil
+}
+
+// Switch is the file system the server holds on to while Drive comes and
+// goes: connected later, disconnected, the helper restarted. Without Drive it
+// is an empty folder, so GNOME Files shows nothing rather than an error.
+type Switch struct {
+	mu sync.RWMutex
+	fs webdav.FileSystem
+}
+
+// Set serves fs from now on; nil serves the empty folder.
+func (s *Switch) Set(fs webdav.FileSystem) {
+	s.mu.Lock()
+	s.fs = fs
+	s.mu.Unlock()
+}
+
+func (s *Switch) current() webdav.FileSystem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.fs == nil {
+		return empty{}
+	}
+
+	return s.fs
+}
+
+// ReadOnly reports whether what is served now accepts no changes.
+func (s *Switch) ReadOnly() bool {
+	ro, ok := s.current().(interface{ ReadOnly() bool })
+
+	return ok && ro.ReadOnly()
+}
+
+func (s *Switch) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
+	return s.current().Mkdir(ctx, name, perm)
+}
+
+func (s *Switch) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	return s.current().OpenFile(ctx, name, flag, perm)
+}
+
+func (s *Switch) RemoveAll(ctx context.Context, name string) error {
+	return s.current().RemoveAll(ctx, name)
+}
+
+func (s *Switch) Rename(ctx context.Context, oldName, newName string) error {
+	return s.current().Rename(ctx, oldName, newName)
+}
+
+func (s *Switch) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	return s.current().Stat(ctx, name)
+}
+
+// empty is the root folder and nothing else.
+type empty struct{}
+
+var emptyRoot = info{Entry{Name: "/", Type: "folder", Mtime: time.Unix(0, 0)}}
+
+func (empty) Stat(_ context.Context, name string) (os.FileInfo, error) {
+	if clean(name) != "/" {
+		return nil, os.ErrNotExist
+	}
+
+	return emptyRoot, nil
+}
+
+func (e empty) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
+		return nil, errReadOnly
+	}
+
+	if _, err := e.Stat(ctx, name); err != nil {
+		return nil, err
+	}
+
+	return &file{fs: &FS{src: emptySource{}}, ctx: ctx, path: "/", info: emptyRoot}, nil
+}
+
+func (empty) ReadOnly() bool { return true }
+
+func (empty) Mkdir(context.Context, string, os.FileMode) error { return errReadOnly }
+func (empty) RemoveAll(context.Context, string) error          { return errReadOnly }
+func (empty) Rename(context.Context, string, string) error     { return errReadOnly }
+
+type emptySource struct{}
+
+func (emptySource) Stat(context.Context, string) (Entry, error)   { return Entry{}, os.ErrNotExist }
+func (emptySource) List(context.Context, string) ([]Entry, error) { return nil, nil }
+func (emptySource) Read(context.Context, string, int64) (io.ReadCloser, error) {
+	return nil, os.ErrNotExist
+}

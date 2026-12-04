@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/develonrails/carbonate/internal/drive"
 	"github.com/develonrails/carbonate/internal/proton"
 	"github.com/develonrails/carbonate/internal/server"
 	"github.com/develonrails/carbonate/internal/session"
@@ -32,6 +33,18 @@ type bridge struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	email  string
+
+	// files is what the server serves at its root. It outlives any one
+	// helper: Drive can be connected, lost and restarted while serving.
+	files drive.Switch
+
+	// helper serves Drive while the bridge runs; activity is where it logs.
+	helper   *drive.Helper
+	activity io.Writer
+
+	// onDriveProblem tells the window that Drive stopped working, in words
+	// for its row.
+	onDriveProblem func(string)
 }
 
 func newBridge() *bridge {
@@ -63,6 +76,32 @@ func (b *bridge) connected() bool {
 	defer b.mu.Unlock()
 
 	return b.conn != nil
+}
+
+// servable reports whether there is anything to serve: calendars and
+// contacts, Drive, or both.
+func (b *bridge) servable() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.conn != nil || b.driveSess != nil
+}
+
+// clientAccount is the username a client signs in with: the calendar
+// account, or with only Drive connected, the Drive one.
+func (b *bridge) clientAccount() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.email != "" {
+		return b.email
+	}
+
+	if b.driveSess != nil {
+		return b.driveSess.Username
+	}
+
+	return ""
 }
 
 // connectService signs in to one Proton service through the browser and
@@ -124,6 +163,8 @@ func (b *bridge) connectService(ctx context.Context, service proton.Service, onU
 	b.mu.Unlock()
 
 	if service == proton.Drive {
+		go b.startDrive()
+
 		return fresh, nil
 	}
 
@@ -184,10 +225,12 @@ func (b *bridge) open(bridgePassword string) error {
 // which is stored as it rotates.
 func (b *bridge) checkDrive(ctx context.Context) error {
 	b.mu.Lock()
-	sess, password := b.driveSess, b.password
+	sess, password, running := b.driveSess, b.password, b.helper != nil
 	b.mu.Unlock()
 
-	if sess == nil {
+	// Two processes refreshing one session strand each other: while the
+	// helper runs, it is the one that keeps the session alive.
+	if sess == nil || running {
 		return nil
 	}
 
@@ -207,6 +250,10 @@ func (b *bridge) checkDrive(ctx context.Context) error {
 func (b *bridge) disconnect(ctx context.Context, service proton.Service) error {
 	if service == proton.CalendarContacts {
 		b.stop()
+	} else {
+		// The helper holds the newest token; stop it before signing out with
+		// what it last stored.
+		b.stopDrive()
 	}
 
 	b.mu.Lock()
@@ -333,7 +380,7 @@ func (b *bridge) running() bool {
 func (b *bridge) start(address string, activity io.Writer, watch time.Duration) error {
 	b.mu.Lock()
 
-	if b.conn == nil {
+	if b.conn == nil && b.driveSess == nil {
 		b.mu.Unlock()
 
 		return errors.New("not connected to Proton yet")
@@ -346,7 +393,13 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 	}
 
 	conn, email, password := b.conn, b.email, b.password
+
+	// With only Drive connected, its account is the one clients sign in as.
+	if email == "" && b.driveSess != nil {
+		email = b.driveSess.Username
+	}
 	paths := server.PathsFile(b.path)
+	b.activity = activity
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -368,6 +421,7 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 			Activity: activity,
 			Watch:    watch,
 			Paths:    paths,
+			Files:    &b.files,
 		})
 	}()
 
@@ -386,11 +440,117 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 		return err
 
 	case <-afterBind():
+		go b.startDrive()
+
 		return nil
 	}
 }
 
+// startDrive starts the Drive helper, if Drive is connected and the bridge
+// is serving. While it runs, the helper owns the Drive session: every token
+// Proton rotates comes back here and is stored before anything else happens.
+func (b *bridge) startDrive() {
+	b.mu.Lock()
+	sess, serving, running, activity := b.driveSess, b.cancel != nil, b.helper != nil, b.activity
+	b.mu.Unlock()
+
+	if sess == nil || !serving || running {
+		return
+	}
+
+	node, script, err := drive.Locate()
+	if err != nil {
+		b.driveProblem(err.Error())
+
+		return
+	}
+
+	path := session.DrivePath(b.path)
+
+	h, err := drive.Start(context.Background(), drive.Config{
+		Node:    node,
+		Script:  script,
+		Session: sess,
+		OnSession: func(uid, refreshToken string) {
+			b.mu.Lock()
+			password := b.password
+			b.mu.Unlock()
+
+			if err := session.NewFile(path, password, sess).Update(uid, refreshToken); err != nil {
+				fmt.Fprintf(activity, "Drive: could not store the refreshed session: %v\n", err)
+			}
+		},
+		OnSignedOut: func() {
+			b.driveProblem("Proton has ended this connection. Connect again.")
+		},
+		Log: activity,
+	})
+	if err != nil {
+		b.driveProblem(err.Error())
+
+		return
+	}
+
+	b.mu.Lock()
+	if b.cancel == nil || b.driveSess != sess {
+		// Stopped, or disconnected, while the helper was starting.
+		b.mu.Unlock()
+		h.Close()
+
+		return
+	}
+
+	b.helper = h
+	b.mu.Unlock()
+
+	b.files.Set(drive.NewFS(h))
+	fmt.Fprintln(activity, "Drive: serving your files")
+
+	go func() {
+		<-h.Done()
+
+		b.mu.Lock()
+		unexpected := b.helper == h
+		if unexpected {
+			b.helper = nil
+		}
+		b.mu.Unlock()
+
+		if unexpected {
+			b.files.Set(nil)
+			b.driveProblem("Drive stopped unexpectedly. Turn the bridge off and on to try again.")
+		}
+	}()
+}
+
+// stopDrive stops the helper. The session it leaves behind is the one it
+// last reported, already stored.
+func (b *bridge) stopDrive() {
+	b.mu.Lock()
+	h := b.helper
+	b.helper = nil
+	b.mu.Unlock()
+
+	b.files.Set(nil)
+
+	if h != nil {
+		h.Close()
+	}
+}
+
+func (b *bridge) driveProblem(message string) {
+	if b.activity != nil {
+		fmt.Fprintf(b.activity, "Drive: %s\n", message)
+	}
+
+	if b.onDriveProblem != nil {
+		b.onDriveProblem(message)
+	}
+}
+
 func (b *bridge) stop() {
+	b.stopDrive()
+
 	b.mu.Lock()
 	cancel, done := b.cancel, b.done
 	b.cancel, b.done = nil, nil

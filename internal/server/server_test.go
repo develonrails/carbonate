@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"golang.org/x/net/webdav"
 )
 
 func reached() (http.Handler, *bool) {
@@ -165,3 +167,40 @@ func TestIndexAdvertisesDAVOnGet(t *testing.T) {
 		t.Error("the index page carries no Dav header")
 	}
 }
+
+func TestRootServesFilesAndStillAnswersOptions(t *testing.T) {
+	root := Root(nil, nil)
+
+	rec := httptest.NewRecorder()
+	root.ServeHTTP(rec, httptest.NewRequest(http.MethodOptions, "/", nil))
+
+	if dav := rec.Header().Get("Dav"); !strings.Contains(dav, "1") || !strings.Contains(dav, "calendar-access") {
+		t.Errorf("OPTIONS / Dav = %q; GNOME Online Accounts needs class 1 there", dav)
+	}
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("PROPFIND", "/", nil)
+	req.Header.Set("Depth", "1")
+	root.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND / = %d; GVfs mounts the root as a folder", rec.Code)
+	}
+}
+
+func TestReadOnlyFilesRefuseWithForbidden(t *testing.T) {
+	root := Root(readOnlyFS{webdav.NewMemFS()}, nil)
+
+	for _, method := range []string{http.MethodPut, "MKCOL", http.MethodDelete, "MOVE"} {
+		rec := httptest.NewRecorder()
+		root.ServeHTTP(rec, httptest.NewRequest(method, "/upload.txt", strings.NewReader("x")))
+
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s on read-only files = %d, want 403 so GNOME Files says permission denied", method, rec.Code)
+		}
+	}
+}
+
+type readOnlyFS struct{ webdav.FileSystem }
+
+func (readOnlyFS) ReadOnly() bool { return true }
