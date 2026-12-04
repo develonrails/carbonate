@@ -38,7 +38,14 @@ func placeDrive(on bool, previous, user, addr, password string) (string, error) 
 			errs = append(errs, places.ForgetPassword(oldUser, oldAddr))
 		}
 
-		return "", errors.Join(errs...)
+		// Half a removal is still something in place — the bookmark, or the
+		// password behind it. Keep the record, so the next attempt knows
+		// what to finish; dropping it would strand both for good.
+		if err := errors.Join(errs...); err != nil {
+			return previous, err
+		}
+
+		return "", nil
 	}
 
 	if user == "" || password == "" {
