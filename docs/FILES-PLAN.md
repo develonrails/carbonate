@@ -1,6 +1,6 @@
 # Plan: Proton Drive as WebDAV
 
-Status: **plan, nothing built.** Written 3 December 2026.
+Status: **phase 1 (read-only) built**, see "Where it stands". Written 3 December 2026.
 
 GNOME Online Accounts offers three things for a WebDAV account: calendar,
 contacts and files. carbonate serves the first two. This plan is about the
@@ -196,6 +196,80 @@ building anything:
      be published with it. Check this before the first release.
    - Not verified: whether the node26 extension is available for the GNOME 50
      SDK, and whether esbuild handles the `.ts` exports.
+
+## Spike result (3 December 2026)
+
+Proton's SDK (`@protontech/drive-sdk` 0.25.0, `@protontech/crypto` 2.2.0)
+runs under plain Node 26, with a Drive session carbonate got from the browser
+(`proton.BeginFork(ctx, proton.Drive)`), on a free test account:
+
+- root folder reached in 0.5 s; children listed with their names decrypted;
+- a 550 kB image downloaded in 0.44 s, signature verified;
+- the session refreshed itself under `external-drive-carbonate@…`.
+
+What it took (branch `spike/drive-sdk`, `spike/drive-sdk/list.ts`, not for
+merging):
+
+- Proton's account package (`incubating/account/js`, MIT, not on npm) copied
+  in, for the API client, token refresh and address keys. Its
+  `SessionCredentials` is a small in-memory class here; rotated tokens are
+  written straight back.
+- esbuild bundles it to one 1.6 MB `.mjs`, with
+  `--alias:openpgp/lightweight=openpgp`, because `@protontech/crypto` imports
+  openpgp's browser-only build. No `--conditions=browser`, and no
+  `createRequire` banner: the SDK already declares one.
+- The SDK logs every request at INFO through its default telemetry. The
+  helper passes its own, quiet one.
+- `FileDownloader.getSeekableStream()` exists, so a `GET` with `Range` can be
+  answered without downloading the whole file first.
+
+**Changed by the spike:** the helper owns the Drive session while it runs,
+rather than sending each request through carbonate. Proton's account package
+already refreshes tokens, and keeping that in one place is simpler than
+proxying. carbonate keeps storing `drive.json`. It passes the session to the
+helper at start and stores every rotated token the helper reports back, and
+it stops refreshing the Drive session itself while the helper runs.
+
+## Where it stands (4 December 2026)
+
+**Phase 1 — read-only — is done**, and with it the packaging that phase 3
+was for:
+
+- `drive-helper/` (GPL-3.0) serves stat, list and read over a Unix socket.
+  - It follows Drive's changes the way Proton asks: its event scheduler
+    (every 30 s) and `iterateEvents`, which keeps the SDK's own cache in step.
+    (`subscribeToDriveEvents` only covers account-wide events and wants a
+    `latestEventIdProvider`.)
+  - Listings are cached per folder until an event says otherwise, and for at
+    most 10 minutes. At most 4 are fetched at once.
+  - A 64 MiB cache holds decrypted 1 MiB chunks, and an open reader is reused
+    for 30 s.
+- `internal/drive` serves it as a read-only WebDAV file system from the root
+  of the bridge. Each entry's details come from the last listing. Changes are
+  refused with 403 before WebDAV would call them 404.
+- `internal/places` adds a bookmark called Proton Drive to the sidebar of
+  GNOME Files, and stores the bridge password where GVfs looks for it. That
+  is GVfs's network-password schema with protocol `http`, object `carbonate`
+  (the Basic realm), authtype `basic` and port. The window turns it on when
+  Drive connects; Drive settings turns it off.
+- Both manifests build the helper offline from
+  `build/flatpak/drive-helper-sources.json` (`node-sources.py`), with Node 26
+  from `org.freedesktop.Sdk.Extension.node26`. CI type-checks the helper and
+  checks that list against the lockfile.
+- Tested live on a free test account, through GVfs:
+  - mount, list and copy;
+  - a range request read from the right place;
+  - a second read served from the cache;
+  - calendar discovery from the root, with Drive files on it, covered by
+    `TestServerAddressAloneFindsBoth`.
+
+**Next: phase 2, writing**, on the test account only:
+
+- PUT, for a new file and for a new revision;
+- MKCOL;
+- MOVE;
+- DELETE, to the trash, never permanently;
+- dropping `ReadOnly()` from `drive.FS`.
 
 ## Phases
 

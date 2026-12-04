@@ -124,8 +124,12 @@ background app settings.
 > Proton refused it. Accounts connected before Proton made this change keep
 > working.
 
-**Drive** has its own Connect button. In this version it only connects —
-serving your files to GNOME Files is the next step, see
+**Drive** has its own Connect button, and works on free accounts too. Once
+connected, Proton Drive appears in the sidebar of GNOME Files as **Proton
+Drive**, and opens without asking for a password. It is **read-only** for now:
+browse, open and copy, but not change. **Drive settings** turns the sidebar
+entry off and on. Under the hood carbonate runs Proton's own Drive SDK, which
+takes care of Drive's end-to-end encryption; see
 [docs/FILES-PLAN.md](docs/FILES-PLAN.md).
 
 The same thing from a terminal, which still signs in with your password:
@@ -216,16 +220,16 @@ reasoning.
 
 ## Scope
 
-Calendar and contacts only.
+Calendar, contacts, and Proton Drive in GNOME Files — read-only, for now.
 
 **Mail** is already handled by the official [Proton Mail
 Bridge](https://proton.me/mail/bridge), which is supported and does the job.
 
-**Files** are out of scope. Proton shipped an official [Drive
-CLI](https://proton.me/blog/proton-drive-cli) for Linux in June 2026, and
-[rclone](https://rclone.org/protondrive/) has had a Proton Drive backend for a
-while. File sync also wants WebDAV or a FUSE mount, not CalDAV — a different
-protocol and a different problem.
+**Syncing a folder** — a local copy that works offline, with ticks on what
+has been uploaded — is not what carbonate does. Drive is a network location:
+always current, never stored on the computer. Proton's
+[Drive CLI](https://proton.me/blog/proton-drive-cli) copies files in and out
+from a terminal.
 
 ## Security and risk
 
