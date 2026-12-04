@@ -23,8 +23,8 @@ import (
 // Script at a flag brings it back here, speaking the helper's protocol. The
 // real helper needs Node and Proton; this needs neither.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "-fake-helper" {
-		fakeHelper()
+	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "-fake-helper") {
+		fakeHelper(os.Args[1] == "-fake-helper-fail")
 
 		return
 	}
@@ -32,7 +32,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func fakeHelper() {
+func fakeHelper(fail bool) {
 	in := bufio.NewScanner(os.Stdin)
 	if !in.Scan() {
 		os.Exit(1)
@@ -44,7 +44,9 @@ func fakeHelper() {
 		os.Exit(1)
 	}
 
-	if os.Getenv("FAKE_HELPER_FAIL") != "" {
+	// The helper gets almost nothing of carbonate's environment, so how to
+	// behave comes in as its argument.
+	if fail {
 		fmt.Println(`{"event":"fatal","message":"Proton refused the session"}`)
 		os.Exit(1)
 	}
@@ -86,13 +88,8 @@ func fakeHelper() {
 	os.Remove(socket)
 }
 
-func startFake(t *testing.T, env ...string) (*Helper, *sync.Map, error) {
+func startFake(t *testing.T, script string) (*Helper, *sync.Map, error) {
 	t.Helper()
-
-	for _, e := range env {
-		k, v, _ := strings.Cut(e, "=")
-		t.Setenv(k, v)
-	}
 
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 
@@ -101,7 +98,7 @@ func startFake(t *testing.T, env ...string) (*Helper, *sync.Map, error) {
 
 	h, err := Start(context.Background(), Config{
 		Node:      exe,
-		Script:    "-fake-helper",
+		Script:    script,
 		Session:   &session.Session{UID: "uid-1", RefreshToken: "first", SaltedKeyPassword: []byte("salted"), AppVersion: "external-drive-carbonate@0.1.0"},
 		OnSession: func(uid, refresh string) { stored.Store(uid, refresh) },
 	})
@@ -110,7 +107,7 @@ func startFake(t *testing.T, env ...string) (*Helper, *sync.Map, error) {
 }
 
 func TestHelperStartsAndStoresTheRotatedToken(t *testing.T) {
-	h, stored, err := startFake(t)
+	h, stored, err := startFake(t, "-fake-helper")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +146,7 @@ func TestHelperStartsAndStoresTheRotatedToken(t *testing.T) {
 }
 
 func TestHelperStopsWhenClosed(t *testing.T) {
-	h, _, err := startFake(t)
+	h, _, err := startFake(t, "-fake-helper")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,8 +161,35 @@ func TestHelperStopsWhenClosed(t *testing.T) {
 }
 
 func TestHelperFailureSaysWhy(t *testing.T) {
-	_, _, err := startFake(t, "FAKE_HELPER_FAIL=1")
+	_, _, err := startFake(t, "-fake-helper-fail")
 	if err == nil || !strings.Contains(err.Error(), "Proton refused the session") {
 		t.Fatalf("err = %v, want the helper's own reason", err)
+	}
+}
+
+func TestHelperGetsNoneOfCarbonatesEnvironment(t *testing.T) {
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+	t.Setenv("CARBONATE_BRIDGE_PASSWORD", "secret")
+	t.Setenv("FLATPAK_ID", "")
+
+	cmd := command("/usr/bin/node", "helper.mjs", "/run/x", "/run/x/s")
+
+	for _, kv := range cmd.Env {
+		if strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS=") || strings.HasPrefix(kv, "CARBONATE_BRIDGE_PASSWORD=") {
+			t.Errorf("the helper inherits %s", kv)
+		}
+	}
+}
+
+func TestInsideFlatpakTheHelperGetsASandboxOfItsOwn(t *testing.T) {
+	t.Setenv("FLATPAK_ID", "io.github.develonrails.Carbonate")
+
+	cmd := command("/app/node/bin/node", "/app/lib/carbonate/drive-helper.mjs", "/home/x/.var/app/id/sandbox/drive-1", "/home/x/.var/app/id/sandbox/drive-1/h.sock")
+	args := strings.Join(cmd.Args, " ")
+
+	for _, want := range []string{"flatpak-spawn", "--sandbox ", "--sandbox-expose=drive-1", "/usr/bin/env -i CARBONATE_DRIVE_SOCKET="} {
+		if !strings.Contains(args, want) {
+			t.Errorf("command %q lacks %q", args, want)
+		}
 	}
 }

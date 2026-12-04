@@ -35,8 +35,12 @@ finish-args:
 
   # Proton Drive goes in the sidebar of GNOME Files as a bookmark called
   # Proton Drive: GNOME Online Accounts would name it after the account. GTK
-  # keeps those bookmarks in this one folder, and carbonate only adds or
-  # removes its own line.
+  # keeps those bookmarks in this folder, and carbonate only adds or removes
+  # its own line. The grant is the whole folder — a file is written beside
+  # the bookmarks and renamed over them, so a half-written one is never read
+  # — and so also covers gtk.css and settings.ini, which carbonate never
+  # touches. The Drive helper, which runs third-party npm code, does not get
+  # it: it runs in a sandbox of its own (internal/drive/helper.go).
   - --filesystem=xdg-config/gtk-3.0
 
 modules:

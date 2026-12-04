@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/develonrails/carbonate/internal/session"
@@ -103,18 +104,27 @@ func Start(ctx context.Context, cfg Config) (*Helper, error) {
 		return nil, errors.New("no Drive session")
 	}
 
-	// The socket lives in a directory only this user can enter. The runtime
-	// directory is per-user already, and inside the Flatpak per-app.
-	dir, err := os.MkdirTemp(os.Getenv("XDG_RUNTIME_DIR"), "carbonate-drive-")
+	base, err := socketBase()
+	if err != nil {
+		return nil, err
+	}
+
+	// The socket lives in a directory only this user can enter.
+	dir, err := os.MkdirTemp(base, "drive-")
 	if err != nil {
 		return nil, fmt.Errorf("making a place for the Drive helper's socket: %w", err)
 	}
 
-	socket := filepath.Join(dir, "helper.sock")
+	socket := filepath.Join(dir, "h.sock")
 
-	cmd := exec.Command(cfg.Node, cfg.Script)
-	cmd.Env = append(os.Environ(), "CARBONATE_DRIVE_SOCKET="+socket)
-	cmd.Stderr = prefixed(cfg.Log)
+	// A Unix socket's path has room for 107 bytes; a home directory long
+	// enough would cut it short, and the helper would listen elsewhere.
+	if len(socket) > 100 {
+		os.RemoveAll(dir)
+		return nil, fmt.Errorf("the path for the Drive helper's socket is too long: %s", socket)
+	}
+
+	cmd := command(cfg.Node, cfg.Script, dir, socket)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -123,6 +133,12 @@ func Start(ctx context.Context, cfg Config) (*Helper, error) {
 	}
 
 	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+
+	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		os.RemoveAll(dir)
 		return nil, err
@@ -150,9 +166,16 @@ func Start(ctx context.Context, cfg Config) (*Helper, error) {
 	}
 
 	ready := make(chan struct{})
-	go h.events(stdout, cfg, ready)
+	read := make(chan struct{}, 2)
 
+	go func() { h.events(stdout, cfg, ready); read <- struct{}{} }()
+	go func() { logLines(stderr, cfg.Log); read <- struct{}{} }()
+
+	// Both pipes are read to the end before Wait, which closes them: a last
+	// line — the reason the helper gave up, a rotated token — is not lost.
 	go func() {
+		<-read
+		<-read
 		_ = cmd.Wait()
 		os.RemoveAll(dir)
 		close(h.done)
@@ -189,12 +212,102 @@ func Start(ctx context.Context, cfg Config) (*Helper, error) {
 	}
 }
 
-// events reads what the helper reports on stdout.
-func (h *Helper) events(stdout io.Reader, cfg Config, ready chan struct{}) {
-	scanner := bufio.NewScanner(stdout)
-	signalled := false
+// socketBase is where the socket's directory goes. Inside the Flatpak, the
+// one place the helper's own sandbox can be given is the instance's sandbox
+// directory (~/.var/app/ID/sandbox), shared by name with --sandbox-expose.
+// Outside, the user's runtime directory.
+func socketBase() (string, error) {
+	if id := os.Getenv("FLATPAK_ID"); id != "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+
+		base := filepath.Join(home, ".var", "app", id, "sandbox")
+		if err := os.MkdirAll(base, 0o700); err != nil {
+			return "", fmt.Errorf("making the sandbox directory: %w", err)
+		}
+
+		return base, nil
+	}
+
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return dir, nil
+	}
+
+	return os.TempDir(), nil
+}
+
+// command runs the helper with as little as it needs.
+//
+// Inside the Flatpak it gets a sandbox of its own, through the portal: no
+// D-Bus — so no keyring — none of the app's files or permissions beyond /app,
+// an empty environment, and only the folder its socket is in (verified: no
+// session bus socket, no ~/.config/gtk-3.0, no keyrings, no session files,
+// one environment variable, the socket reachable from both sides). It keeps the
+// network, which is where Proton is. The helper bundles third-party npm
+// packages; this is what keeps one gone bad from reaching what carbonate can.
+//
+// Outside, it gets a minimal environment: no session bus address, no
+// variables of carbonate's own.
+func command(node, script, dir, socket string) *exec.Cmd {
+	if os.Getenv("FLATPAK_ID") != "" {
+		// --clear-env does not take in --sandbox mode: the helper got the
+		// app's whole environment all the same. env -i, inside the new
+		// sandbox, is what empties it.
+		return exec.Command("flatpak-spawn",
+			"--sandbox",
+			"--watch-bus",
+			"--sandbox-expose="+filepath.Base(dir),
+			"/usr/bin/env", "-i",
+			"CARBONATE_DRIVE_SOCKET="+socket,
+			node, script)
+	}
+
+	cmd := exec.Command(node, script)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"CARBONATE_DRIVE_SOCKET=" + socket,
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.Getenv("HOME"),
+		"LANG=C.UTF-8",
+	}
+
+	return cmd
+}
+
+// maxLine is the longest line read from the helper. Its messages are short;
+// this is generous, and past it the rest of a line is skipped, not the rest
+// of the stream — an unread pipe would stop the helper mid-write.
+const maxLine = 1 << 20
+
+func lines(r io.Reader, each func([]byte)) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64<<10), maxLine)
 
 	for scanner.Scan() {
+		each(scanner.Bytes())
+	}
+
+	// A line too long, or a read error: keep draining so the helper is
+	// never blocked writing to a pipe nobody reads.
+	_, _ = io.Copy(io.Discard, r)
+}
+
+// logLines turns the helper's stderr into log lines of carbonate's own.
+func logLines(r io.Reader, w io.Writer) {
+	lines(r, func(line []byte) {
+		if w != nil {
+			fmt.Fprintf(w, "Drive: %s\n", strings.TrimPrefix(string(line), "drive-helper: "))
+		}
+	})
+}
+
+// events reads what the helper reports on stdout.
+func (h *Helper) events(stdout io.Reader, cfg Config, ready chan struct{}) {
+	signalled := false
+
+	lines(stdout, func(line []byte) {
 		var e struct {
 			Event        string
 			UID          string
@@ -202,8 +315,8 @@ func (h *Helper) events(stdout io.Reader, cfg Config, ready chan struct{}) {
 			Message      string
 		}
 
-		if json.Unmarshal(scanner.Bytes(), &e) != nil {
-			continue
+		if json.Unmarshal(line, &e) != nil {
+			return
 		}
 
 		switch e.Event {
@@ -225,7 +338,7 @@ func (h *Helper) events(stdout io.Reader, cfg Config, ready chan struct{}) {
 			h.fatal = e.Message
 			h.mu.Unlock()
 		}
-	}
+	})
 }
 
 func (h *Helper) reason() string {
@@ -244,32 +357,25 @@ func (h *Helper) Done() <-chan struct{} { return h.done }
 
 // Close stops the helper: closing stdin asks it to go, and a helper that does
 // not is killed.
+//
+// Close returns once the helper is gone and its last words are read, so no
+// rotated token arrives after it — when a disconnect has already removed the
+// session it would belong to.
 func (h *Helper) Close() {
 	h.stdin.Close()
 
 	select {
 	case <-h.done:
+		return
 	case <-time.After(5 * time.Second):
+	}
+
+	_ = h.cmd.Process.Signal(syscall.SIGTERM)
+
+	select {
+	case <-h.done:
+	case <-time.After(2 * time.Second):
 		_ = h.cmd.Process.Kill()
 		<-h.done
 	}
-}
-
-// prefixed turns the helper's stderr into log lines of carbonate's own.
-func prefixed(w io.Writer) io.Writer {
-	if w == nil {
-		return io.Discard
-	}
-
-	r, pw := io.Pipe()
-
-	go func() {
-		scanner := bufio.NewScanner(r)
-		for scanner.Scan() {
-			line := strings.TrimPrefix(scanner.Text(), "drive-helper: ")
-			fmt.Fprintf(w, "Drive: %s\n", line)
-		}
-	}()
-
-	return pw
 }
