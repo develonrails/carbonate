@@ -48,18 +48,46 @@ var ErrFIDO2Unsupported = errors.New("account requires a FIDO2 security key, whi
 // So the version number is not checked at all, and the product is checked
 // against a list carbonate is not on. "mail" is what works. "bridge" — what
 // carbonate actually is — is refused outright, which is worth knowing before
-// anyone decides to be more honest here; the official Bridge requires a paid
-// plan, and carbonate works on a free one.
+// anyone decides to be more honest here. Since late 2026 Proton refuses
+// linux-mail to new logins on free plans as well (9200), by password or
+// through the browser; see fork.go.
 //
 // CARBONATE_APP_VERSION overrides it, for the day this stops being true.
 const defaultAppVersion = "linux-mail@1.0.0"
 
+// versionOverride is CARBONATE_APP_VERSION, empty when it is not set.
+func versionOverride() string {
+	return os.Getenv("CARBONATE_APP_VERSION")
+}
+
+// appVersion is what a session being created identifies as.
 func appVersion() string {
-	if v := os.Getenv("CARBONATE_APP_VERSION"); v != "" {
+	if v := versionOverride(); v != "" {
 		return v
 	}
 
 	return defaultAppVersion
+}
+
+// VersionFor is what a session that already exists identifies as: the
+// version it was created under, which is recorded in the session itself.
+//
+// The override deliberately does not apply here. Proton ties a session to the
+// app version that asked for it, so speaking a different one on a refresh is
+// what gets an existing session refused — and a Drive session created as
+// DriveAppVersion would otherwise be resumed as linux-mail, or as whatever
+// the environment happened to say. Setting the override changes what the
+// *next* session is created as, and that session then keeps it for life.
+//
+// A session from before carbonate recorded a version has nothing to go on, so
+// the override still speaks for those: it is the only way to say what they
+// are.
+func VersionFor(sessionVersion string) string {
+	if sessionVersion != "" {
+		return sessionVersion
+	}
+
+	return appVersion()
 }
 
 // apiURL returns the Proton API host. Empty means the production API; tests
@@ -94,6 +122,9 @@ type Conn struct {
 	// carry a token that the user keyring opens, but legacy ones still need
 	// this passphrase directly.
 	saltedKeyPass []byte
+
+	// version is the app version this session identifies as.
+	version string
 
 	// Credentials for raw requests, kept current as Proton rotates them.
 	mu          sync.RWMutex
@@ -198,7 +229,12 @@ func (c *Conn) attempt(ctx context.Context, method, path string, body, out any) 
 		return 0, fmt.Errorf("building request for %s: %w", path, err)
 	}
 
-	req.Header.Set("x-pm-appversion", appVersion())
+	version := c.version
+	if version == "" {
+		version = appVersion()
+	}
+
+	req.Header.Set("x-pm-appversion", version)
 	req.Header.Set("x-pm-uid", uid)
 	req.Header.Set("Authorization", "Bearer "+token)
 
@@ -561,8 +597,8 @@ func (c *Conn) Close() {
 	}
 }
 
-func newManager() *api.Manager {
-	opts := []api.Option{api.WithAppVersion(appVersion())}
+func newManager(version string) *api.Manager {
+	opts := []api.Option{api.WithAppVersion(version)}
 
 	if u := apiURL(); u != "" {
 		opts = append(opts, api.WithHostURL(u))
@@ -697,7 +733,8 @@ type TokenStore interface {
 func Resume(ctx context.Context, store TokenStore) (*Conn, error) {
 	s := store.Session()
 
-	m := newManager()
+	version := VersionFor(s.AppVersion)
+	m := newManager(version)
 
 	c, auth, err := m.NewClientWithRefresh(ctx, s.UID, s.RefreshToken)
 	if err != nil {
@@ -713,7 +750,7 @@ func Resume(ctx context.Context, store TokenStore) (*Conn, error) {
 		return nil, fmt.Errorf("persisting refreshed token: %w", err)
 	}
 
-	conn := &Conn{Manager: m, Client: c}
+	conn := &Conn{Manager: m, Client: c, version: version}
 	conn.setCredentials(auth.UID, auth.AccessToken)
 
 	// Any authenticated call will do: go-proton-api renews the token when it
@@ -769,6 +806,13 @@ func unlockStored(ctx context.Context, c *api.Client, user api.User, s *session.
 		if kr, err := user.Keys.Unlock(s.SaltedKeyPassword, nil); err == nil && kr != nil && kr.CountDecryptionEntities() > 0 {
 			return kr, s.SaltedKeyPassword, nil
 		}
+	}
+
+	// A session from the browser carries only the salted key password: the
+	// mailbox password never reached carbonate. If that no longer opens the
+	// keys, there is nothing to derive a new one from.
+	if len(s.MailboxPassword) == 0 {
+		return nil, nil, ErrConnectAgain
 	}
 
 	kr, salted, err := unlock(ctx, c, user, s.MailboxPassword)

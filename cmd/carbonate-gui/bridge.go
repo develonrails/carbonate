@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/develonrails/carbonate/internal/drive"
 	"github.com/develonrails/carbonate/internal/proton"
 	"github.com/develonrails/carbonate/internal/server"
 	"github.com/develonrails/carbonate/internal/session"
@@ -27,9 +27,38 @@ type bridge struct {
 	sess     *session.Session
 	conn     *proton.Conn
 
+	// driveSess is the separate Proton Drive session. See session.DrivePath.
+	driveSess *session.Session
+
 	cancel context.CancelFunc
 	done   chan struct{}
 	email  string
+
+	// files is what the server serves at its root. It outlives any one
+	// helper: Drive can be connected, lost and restarted while serving.
+	files drive.Switch
+
+	// helper serves Drive while the bridge runs; activity is where it logs.
+	helper   *drive.Helper
+	activity io.Writer
+
+	// driveStarting, driveRun and driveCancel keep to one helper at a time;
+	// see startDrive.
+	driveStarting bool
+	driveRun      int
+	driveCancel   context.CancelFunc
+
+	// driveStarted is closed when the start under way has finished, one way
+	// or the other; stopDrive waits for it, so no new start overlaps an old
+	// helper still on its way out.
+	driveStarted chan struct{}
+
+	// sessionWrite keeps the helper's token rotations to one write at a time.
+	sessionWrite sync.Mutex
+
+	// onDriveProblem tells the window that Drive stopped working, in words
+	// for its row.
+	onDriveProblem func(string)
 }
 
 func newBridge() *bridge {
@@ -50,159 +79,270 @@ func (b *bridge) sessionPath() string {
 	return b.path
 }
 
+// hasSession reports whether anything is stored to unlock.
 func (b *bridge) hasSession() bool {
-	if b.path == "" {
-		return false
+	return b.has(proton.CalendarContacts) || b.has(proton.Drive)
+}
+
+// connected reports whether the calendar session is live.
+func (b *bridge) connected() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.conn != nil
+}
+
+// servable reports whether there is anything to serve: calendars and
+// contacts, Drive, or both.
+func (b *bridge) servable() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.conn != nil || b.driveSess != nil
+}
+
+// clientAccount is the username a client signs in with: the calendar
+// account, or with only Drive connected, the Drive one.
+func (b *bridge) clientAccount() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.email != "" {
+		return b.email
 	}
 
-	_, err := os.Stat(b.path)
-
-	return err == nil
-}
-
-// asker reaches the person while a login is under way, for what can only be
-// known once Proton has answered: a puzzle to solve, or a code to type. The
-// window implements it; the bridge only knows when to ask.
-//
-// Each method waits for the answer, so none may be called from GTK's thread.
-type asker interface {
-	// confirmCaptcha offers the page with Proton's puzzle and returns once
-	// the person says they have solved it.
-	confirmCaptcha(link string) error
-
-	// verificationToken offers the page for any other kind of challenge and
-	// returns the token the person brings back from it.
-	verificationToken(link string) (string, error)
-
-	// twoFactorCode asks for the code an authenticator app shows. stale says
-	// that one was typed earlier and has probably expired since.
-	twoFactorCode(stale bool) (string, error)
-}
-
-// The window answers a CAPTCHA by waiting, as the terminal does. Without this
-// it would be asked for a token there is no way to get.
-var (
-	_ proton.Prompter         = (*guiPrompter)(nil)
-	_ proton.CaptchaConfirmer = (*guiPrompter)(nil)
-)
-
-// guiPrompter answers the interactive parts of login, from what the window
-// already collected where it can and by asking where it cannot.
-//
-// Login only asks for a mailbox password on a two-password account, where the
-// key that unlocks your data is separate from the one that proves who you
-// are. Most accounts use one password for both.
-type guiPrompter struct {
-	mailbox   []byte
-	twoFactor string
-	ask       asker
-
-	// solvedPuzzle records that the person went off to a browser. A
-	// two-factor code typed before that has had time to expire: they last
-	// thirty seconds, and a CAPTCHA takes longer than that.
-	solvedPuzzle bool
-}
-
-func (p *guiPrompter) Password(string) ([]byte, error) {
-	if len(p.mailbox) == 0 {
-		return nil, errors.New("this account keeps its mailbox password separate; fill in the mailbox password field")
-	}
-
-	return p.mailbox, nil
-}
-
-// Line is only ever asked for the two-factor code.
-func (p *guiPrompter) Line(string) (string, error) {
-	typed := p.twoFactor != ""
-
-	if typed && !p.solvedPuzzle {
-		return p.twoFactor, nil
-	}
-
-	return p.ask.twoFactorCode(typed)
-}
-
-// ConfirmCaptcha lets the login carry on with Proton's own challenge token
-// once the puzzle is solved, as the terminal does. There is nothing to paste:
-// the page marks that token as answered.
-func (p *guiPrompter) ConfirmCaptcha(message string) error {
-	if err := p.ask.confirmCaptcha(linkIn(message)); err != nil {
-		return err
-	}
-
-	p.solvedPuzzle = true
-
-	return nil
-}
-
-// Verify is for challenges other than a CAPTCHA, which do hand back a token.
-func (p *guiPrompter) Verify(message string) (string, error) {
-	return p.ask.verificationToken(linkIn(message))
-}
-
-// linkIn finds the page a challenge is answered on. Proton's message is worded
-// for a terminal; the window wants the address on its own, behind a button.
-func linkIn(message string) string {
-	for _, field := range strings.Fields(message) {
-		if strings.HasPrefix(field, "https://") {
-			return field
-		}
+	if b.driveSess != nil {
+		return b.driveSess.Username
 	}
 
 	return ""
 }
 
-// login signs in to Proton and stores the session, returning the bridge
-// password the user must give to their apps.
-func (b *bridge) login(ctx context.Context, username string, password []byte, twoFactor, mailboxPassword string, ask asker) (string, error) {
+// connectService signs in to one Proton service through the browser and
+// stores the session. onURL receives the sign-in address as soon as there is
+// one, to be opened; the call then waits for the person to finish there.
+//
+// The first connection also makes the bridge password, which every later one
+// shares: a calendar app is given one password, whichever services are on.
+// fresh reports that it was just made, so the window can show and remember it.
+func (b *bridge) connectService(ctx context.Context, service proton.Service, onURL func(string)) (fresh bool, err error) {
 	if b.path == "" {
-		return "", errors.New("no configuration directory to store the session in")
+		return false, errors.New("no configuration directory to store the session in")
 	}
 
-	// An empty field means the account is not in two-password mode, so the
-	// login password is also the one that unlocks the keys.
-	mailbox := []byte(mailboxPassword)
-	if len(mailbox) == 0 {
-		mailbox = password
-	}
-
-	sess, err := proton.Login(ctx, username, password, &guiPrompter{
-		mailbox:   mailbox,
-		twoFactor: twoFactor,
-		ask:       ask,
-	})
+	fork, err := proton.BeginFork(ctx, service)
 	if err != nil {
-		return "", err
+		return false, err
 	}
 
-	bridgePassword, err := session.NewBridgePassword()
+	onURL(fork.URL)
+
+	sess, err := fork.Wait(ctx)
 	if err != nil {
-		return "", err
-	}
-
-	if err := session.Save(b.path, bridgePassword, sess); err != nil {
-		return "", err
+		return false, err
 	}
 
 	b.mu.Lock()
-	b.sess, b.password = sess, bridgePassword
+	password := b.password
 	b.mu.Unlock()
 
-	return bridgePassword, b.connect(ctx)
+	if password == "" {
+		if password, err = session.NewBridgePassword(); err != nil {
+			return false, err
+		}
+
+		fresh = true
+	}
+
+	path := b.pathFor(service)
+
+	// A session this replaces would otherwise stay in the account's list of
+	// signed-in devices until Proton expires it.
+	if old, err := session.Load(path, password); err == nil {
+		_ = proton.SignOut(ctx, old)
+	}
+
+	if err := session.Save(path, password, sess); err != nil {
+		return false, err
+	}
+
+	b.mu.Lock()
+	b.password = password
+
+	if service == proton.Drive {
+		b.driveSess = sess
+	} else {
+		b.sess = sess
+	}
+	b.mu.Unlock()
+
+	if service == proton.Drive {
+		// A helper still running holds the old session — or none, signed
+		// out by Proton. The new one needs a helper of its own.
+		b.stopDrive()
+		go b.startDrive()
+
+		return fresh, nil
+	}
+
+	return fresh, b.connect(ctx)
 }
 
-// unlock opens the stored session with an existing bridge password.
-func (b *bridge) unlock(ctx context.Context, bridgePassword string) error {
-	sess, err := session.Load(b.path, bridgePassword)
+// pathFor is where a service's session is kept.
+func (b *bridge) pathFor(service proton.Service) string {
+	if service == proton.Drive {
+		return session.DrivePath(b.path)
+	}
+
+	return b.path
+}
+
+// has reports whether a service has a stored session, working or not.
+func (b *bridge) has(service proton.Service) bool {
+	if b.path == "" {
+		return false
+	}
+
+	_, err := os.Stat(b.pathFor(service))
+
+	return err == nil
+}
+
+// open decrypts whichever sessions are stored. It reaches nothing over the
+// network, so its only failure that matters is a wrong bridge password.
+func (b *bridge) open(bridgePassword string) error {
+	var mail, drive *session.Session
+
+	for _, service := range []proton.Service{proton.CalendarContacts, proton.Drive} {
+		if !b.has(service) {
+			continue
+		}
+
+		sess, err := session.Load(b.pathFor(service), bridgePassword)
+		if err != nil {
+			return err
+		}
+
+		if service == proton.Drive {
+			drive = sess
+		} else {
+			mail = sess
+		}
+	}
+
+	b.mu.Lock()
+	b.sess, b.driveSess, b.password = mail, drive, bridgePassword
+	b.mu.Unlock()
+
+	return nil
+}
+
+// checkDrive confirms the Drive session still works. Nothing uses it yet
+// beyond showing whether it is connected; resuming it refreshes the token,
+// which is stored as it rotates.
+func (b *bridge) checkDrive(ctx context.Context) error {
+	b.mu.Lock()
+	sess, password, running := b.driveSess, b.password, b.helper != nil
+	b.mu.Unlock()
+
+	// Two processes refreshing one session strand each other: while the
+	// helper runs, it is the one that keeps the session alive.
+	if sess == nil || running {
+		return nil
+	}
+
+	conn, err := proton.Resume(ctx, session.NewFile(session.DrivePath(b.path), password, sess))
 	if err != nil {
 		return err
 	}
 
+	conn.Close()
+
+	return nil
+}
+
+// disconnect signs a service out at Proton and forgets it here. With
+// nothing left, the bridge password goes too: the next connection starts
+// afresh, and no app is still holding a password for a session that exists.
+func (b *bridge) disconnect(ctx context.Context, service proton.Service) error {
+	if service == proton.CalendarContacts {
+		b.stop()
+	} else {
+		// The helper holds the newest token; stop it before signing out with
+		// what it last stored.
+		b.stopDrive()
+	}
+
 	b.mu.Lock()
-	b.sess, b.password = sess, bridgePassword
+	sess := b.sess
+	if service == proton.Drive {
+		sess = b.driveSess
+		b.driveSess = nil
+	} else {
+		if b.conn != nil {
+			b.conn.Close()
+		}
+
+		b.sess, b.conn, b.email = nil, nil, ""
+	}
 	b.mu.Unlock()
 
-	return b.connect(ctx)
+	// Signing out is a courtesy to the account's session list. A session
+	// Proton already ended cannot be signed out, and is no reason to keep
+	// it here.
+	if sess != nil {
+		_ = proton.SignOut(ctx, sess)
+	}
+
+	if err := os.Remove(b.pathFor(service)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if !b.has(proton.CalendarContacts) && !b.has(proton.Drive) {
+		_ = session.Forget(b.path)
+
+		b.mu.Lock()
+		b.password = ""
+		b.mu.Unlock()
+	}
+
+	return nil
+}
+
+// forgetAll drops every stored session without asking Proton, for the person
+// who has lost the bridge password and so cannot open them to sign out.
+func (b *bridge) forgetAll() {
+	b.stop()
+
+	for _, service := range []proton.Service{proton.CalendarContacts, proton.Drive} {
+		_ = os.Remove(b.pathFor(service))
+	}
+
+	_ = session.Forget(b.path)
+
+	b.mu.Lock()
+	b.sess, b.driveSess, b.conn, b.email, b.password = nil, nil, nil, "", ""
+	b.mu.Unlock()
+}
+
+// driveAccount is the address the Drive session belongs to.
+func (b *bridge) driveAccount() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.driveSess == nil {
+		return ""
+	}
+
+	return b.driveSess.Username
+}
+
+// currentPassword is the bridge password, once there is one.
+func (b *bridge) currentPassword() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.password
 }
 
 // connect resumes the Proton session, storing rotated tokens as it goes.
@@ -210,6 +350,10 @@ func (b *bridge) connect(ctx context.Context) error {
 	b.mu.Lock()
 	sess, password := b.sess, b.password
 	b.mu.Unlock()
+
+	if sess == nil {
+		return nil
+	}
 
 	conn, err := proton.Resume(ctx, session.NewFile(b.path, password, sess))
 	if err != nil {
@@ -253,7 +397,7 @@ func (b *bridge) running() bool {
 func (b *bridge) start(address string, activity io.Writer, watch time.Duration) error {
 	b.mu.Lock()
 
-	if b.conn == nil {
+	if b.conn == nil && b.driveSess == nil {
 		b.mu.Unlock()
 
 		return errors.New("not connected to Proton yet")
@@ -266,7 +410,13 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 	}
 
 	conn, email, password := b.conn, b.email, b.password
+
+	// With only Drive connected, its account is the one clients sign in as.
+	if email == "" && b.driveSess != nil {
+		email = b.driveSess.Username
+	}
 	paths := server.PathsFile(b.path)
+	b.activity = activity
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -288,6 +438,7 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 			Activity: activity,
 			Watch:    watch,
 			Paths:    paths,
+			Files:    &b.files,
 		})
 	}()
 
@@ -306,11 +457,194 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 		return err
 
 	case <-afterBind():
+		go b.startDrive()
+
 		return nil
 	}
 }
 
+// startDrive starts the Drive helper, if Drive is connected and the bridge
+// is serving. While it runs, the helper owns the Drive session: every token
+// Proton rotates comes back here and is stored before anything else happens.
+//
+// Only one helper may hold a session: two would refresh the same token and
+// sign each other out. driveRun counts starts and stops, so a start that
+// finishes after a stop — or after another start — knows it lost, and goes.
+func (b *bridge) startDrive() {
+	b.mu.Lock()
+	sess, serving, activity := b.driveSess, b.cancel != nil, b.activity
+
+	if sess == nil || !serving || b.helper != nil || b.driveStarting {
+		b.mu.Unlock()
+
+		return
+	}
+
+	b.driveStarting = true
+	b.driveRun++
+	run := b.driveRun
+
+	ctx, cancel := context.WithCancel(context.Background())
+	b.driveCancel = cancel
+
+	started := make(chan struct{})
+	b.driveStarted = started
+	b.mu.Unlock()
+
+	defer close(started)
+
+	defer func() {
+		b.mu.Lock()
+		if b.driveRun == run {
+			b.driveStarting = false
+			b.driveCancel = nil
+		}
+		b.mu.Unlock()
+		cancel()
+	}()
+
+	node, script, err := drive.Locate()
+	if err != nil {
+		b.driveProblem(err.Error())
+
+		return
+	}
+
+	path := session.DrivePath(b.path)
+	signedOut := false
+
+	h, err := drive.Start(ctx, drive.Config{
+		Node:    node,
+		Script:  script,
+		Session: sess,
+		OnSession: func(uid, refreshToken string) {
+			b.mu.Lock()
+			password, current := b.password, b.driveSess == sess
+			b.mu.Unlock()
+
+			// After a disconnect the session file is gone, and must stay
+			// gone: a late rotation is not a reason to write it back.
+			if !current {
+				return
+			}
+
+			b.sessionWrite.Lock()
+			defer b.sessionWrite.Unlock()
+
+			if err := session.NewFile(path, password, sess).Update(uid, refreshToken); err != nil {
+				fmt.Fprintf(activity, "Drive: could not store the refreshed session: %v\n", err)
+			}
+		},
+		OnSignedOut: func() {
+			b.mu.Lock()
+			signedOut = true
+			b.mu.Unlock()
+
+			b.driveProblem("Proton has ended this connection. Connect again.")
+		},
+		Log: activity,
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			b.driveProblem(err.Error())
+		}
+
+		return
+	}
+
+	b.mu.Lock()
+	if b.driveRun != run || b.cancel == nil || b.driveSess != sess {
+		// Stopped, disconnected or started again while this one started.
+		b.mu.Unlock()
+		h.Close()
+
+		return
+	}
+
+	b.helper = h
+	b.files.Set(drive.NewFS(h))
+	b.mu.Unlock()
+
+	fmt.Fprintln(activity, "Drive: serving your files")
+
+	go func() {
+		<-h.Done()
+
+		b.mu.Lock()
+		unexpected := b.helper == h
+		if unexpected {
+			b.helper = nil
+			b.files.Set(nil)
+		}
+		quiet := signedOut
+		b.mu.Unlock()
+
+		// Signed out by Proton, the helper leaves on purpose, and its row
+		// already says why.
+		if unexpected && !quiet {
+			b.driveProblem("Drive stopped unexpectedly. Turn the bridge off and on to try again.")
+		}
+	}()
+}
+
+// stopDrive stops the helper, or one still starting. The session it leaves
+// behind is the one it last reported, already stored.
+func (b *bridge) stopDrive() {
+	b.mu.Lock()
+	h, cancel, started := b.helper, b.driveCancel, b.driveStarted
+	b.helper, b.driveCancel = nil, nil
+	b.driveStarting = false
+	b.driveRun++
+	b.files.Set(nil)
+	b.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	// A start under way closes its helper when it sees it lost; wait for
+	// that, so whatever starts next is the only one on the session.
+	if started != nil {
+		select {
+		case <-started:
+		case <-time.After(15 * time.Second):
+		}
+	}
+
+	if h != nil {
+		h.Close()
+	}
+}
+
+// setOnDriveProblem says where Drive's troubles should be shown. Called from
+// GTK's thread while the bridge's own goroutines may be reading it.
+func (b *bridge) setOnDriveProblem(f func(string)) {
+	b.mu.Lock()
+	b.onDriveProblem = f
+	b.mu.Unlock()
+}
+
+// driveProblem is called from the goroutine that hit the trouble — a start,
+// a sign-out, the helper's watcher — while start() may be writing both of
+// these under the lock, so they are read under it too. Neither is called with
+// it held: the window's end of onDriveProblem hands over to GTK's thread.
+func (b *bridge) driveProblem(message string) {
+	b.mu.Lock()
+	activity, notify := b.activity, b.onDriveProblem
+	b.mu.Unlock()
+
+	if activity != nil {
+		fmt.Fprintf(activity, "Drive: %s\n", message)
+	}
+
+	if notify != nil {
+		notify(message)
+	}
+}
+
 func (b *bridge) stop() {
+	b.stopDrive()
+
 	b.mu.Lock()
 	cancel, done := b.cancel, b.done
 	b.cancel, b.done = nil, nil

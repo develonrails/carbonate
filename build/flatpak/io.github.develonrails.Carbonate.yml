@@ -12,6 +12,7 @@ sdk: org.gnome.Sdk
 
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.golang
+  - org.freedesktop.Sdk.Extension.node26
 
 command: carbonate-gui
 
@@ -32,7 +33,51 @@ finish-args:
   # an unlock prompt with nobody there to answer it.
   - --talk-name=org.freedesktop.secrets
 
+  # Proton Drive goes in the sidebar of GNOME Files as a bookmark called
+  # Proton Drive: GNOME Online Accounts would name it after the account. GTK
+  # keeps those bookmarks in this folder, and carbonate only adds or removes
+  # its own line. The grant is the whole folder — a file is written beside
+  # the bookmarks and renamed over them, so a half-written one is never read
+  # — and so also covers gtk.css and settings.ini, which carbonate never
+  # touches. The Drive helper, which runs third-party npm code, does not get
+  # it: it runs in a sandbox of its own (internal/drive/helper.go).
+  - --filesystem=xdg-config/gtk-3.0
+
 modules:
+  # The Drive helper: Proton's Drive SDK under Node, bundled to one file.
+  # Built offline from drive-helper/package-lock.json — the packages are
+  # listed in drive-helper-sources.json, regenerated with node-sources.py.
+  # Node itself is copied into the app, so nothing is needed at run time.
+  - name: drive-helper
+    buildsystem: simple
+
+    build-options:
+      append-path: /usr/lib/sdk/node26/bin
+      env:
+        npm_config_cache: /run/build/drive-helper/npm-cache
+
+    build-commands:
+      # ./ matters: npm reads a bare a/b.tgz as the GitHub repository a/b.
+      - npm cache add ./npm-tarballs/*.tgz
+      - cd drive-helper && npm ci --offline --ignore-scripts --no-audit --no-fund
+      - cd drive-helper && npm run build
+      - install -Dm644 drive-helper/dist/drive-helper.mjs /app/lib/carbonate/drive-helper.mjs
+      # GPL-3.0, because it bundles @protontech/crypto; carbonate itself
+      # is MIT and talks to it only over a socket.
+      - install -Dm644 drive-helper/COPYING /app/share/licenses/drive-helper/COPYING
+      - install -Dm644 drive-helper/dist/drive-helper.mjs.LEGAL.txt
+        /app/share/licenses/drive-helper/THIRD-PARTY.txt
+      - FLATPAK_DEST=/app /usr/lib/sdk/node26/install.sh
+
+    sources:
+      - type: dir
+        path: ../../drive-helper
+        dest: drive-helper
+        skip:
+          - node_modules
+          - dist
+      - drive-helper-sources.json
+
   - name: carbonate
     buildsystem: simple
 

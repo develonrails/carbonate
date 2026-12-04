@@ -1,0 +1,178 @@
+//go:build gtk
+
+package main
+
+import (
+	"errors"
+	"net/url"
+
+	"github.com/diamondburned/gotk4-adwaita/pkg/adw"
+	"github.com/diamondburned/gotk4/pkg/core/glib"
+	"github.com/diamondburned/gotk4/pkg/gtk/v4"
+
+	"github.com/develonrails/carbonate/internal/places"
+	"github.com/develonrails/carbonate/internal/server"
+)
+
+// placeDrive puts Proton Drive in the sidebar of GNOME Files under its own
+// name, or takes it out, and returns the bookmark now in place — empty once
+// removed. GNOME Online Accounts would show Drive as the account's address; a
+// bookmark can be called Proton Drive.
+//
+// The bookmark signs in as server.FilesUser, whose password opens files and
+// nothing else, and that password goes where GNOME Files looks for it, so
+// opening the bookmark asks for nothing. Not the bridge password: GVfs hands
+// a stored password to anything that asks it to mount the address, and the
+// bridge password opens the calendars too, and the stored sessions.
+//
+// previous is the bookmark carbonate added before, if any: it is replaced,
+// so a change of address or account leaves no dead one behind.
+func placeDrive(on bool, previous, user, addr, password string) (string, error) {
+	if !on {
+		if previous == "" {
+			return "", nil
+		}
+
+		errs := []error{places.RemoveBookmark(previous)}
+		if oldUser, oldAddr, ok := parseBookmark(previous); ok {
+			errs = append(errs, places.ForgetPassword(oldUser, oldAddr))
+		}
+
+		// Half a removal is still something in place — the bookmark, or the
+		// password behind it. Keep the record, so the next attempt knows
+		// what to finish; dropping it would strand both for good.
+		if err := errors.Join(errs...); err != nil {
+			return previous, err
+		}
+
+		return "", nil
+	}
+
+	if user == "" || password == "" {
+		return previous, errors.New("connect Drive first")
+	}
+
+	uri := places.URI(user, addr)
+
+	if err := places.AddBookmark(uri, previous); err != nil {
+		return previous, err
+	}
+
+	if previous != "" && previous != uri {
+		if oldUser, oldAddr, ok := parseBookmark(previous); ok {
+			_ = places.ForgetPassword(oldUser, oldAddr)
+		}
+	}
+
+	if err := places.StorePassword(user, addr, password); err != nil {
+		return uri, err
+	}
+
+	return uri, nil
+}
+
+// applyShowInFiles does placeDrive in the background — the keyring may ask
+// to be unlocked first — and records the result once it is done. Called on
+// GTK's thread, which alone touches the preferences.
+//
+// done, if given, hears whether Drive is in the sidebar afterwards — which,
+// after a failure, is not what was asked for.
+func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
+	previous := u.prefs.FilesBookmark
+	user, addr, password := server.FilesUser, u.prefs.listenOn(), ""
+	if bridgePassword := u.bridge.currentPassword(); bridgePassword != "" && u.bridge.driveAccount() != "" {
+		password = server.FilesPassword(bridgePassword)
+	}
+
+	go func() {
+		uri, err := placeDrive(on, previous, user, addr, password)
+
+		glib.IdleAdd(func() {
+			u.prefs.ShowInFiles, u.prefs.FilesBookmark = uri != "", uri
+			_ = u.prefs.save()
+
+			if done != nil {
+				done(u.prefs.ShowInFiles)
+			}
+
+			if err != nil {
+				u.fail("Could not change "+places.Label+" in Files", err)
+
+				return
+			}
+
+			if on && announce {
+				u.say(places.Label + " is in the sidebar of Files.")
+			}
+		})
+	}()
+}
+
+// parseBookmark recovers the account and address a bookmark was made for.
+func parseBookmark(uri string) (user, addr string, ok bool) {
+	parsed, err := url.Parse(uri)
+	if err != nil || parsed.User == nil {
+		return "", "", false
+	}
+
+	return parsed.User.Username(), parsed.Host, true
+}
+
+// driveGroup is the main page's way to Drive's own settings, there while
+// Drive is connected.
+func (u *ui) driveGroup() *adw.PreferencesGroup {
+	group := adw.NewPreferencesGroup()
+	group.SetTitle("Drive")
+
+	row := adw.NewActionRow()
+	row.SetTitle("Drive settings")
+	row.SetSubtitle("How Proton Drive shows up in Files")
+	row.SetActivatable(true)
+	row.AddSuffix(gtk.NewImageFromIconName("go-next-symbolic"))
+	row.ConnectActivated(func() { u.pages.Push(u.driveSettingsPage()) })
+	group.Add(row)
+
+	return group
+}
+
+// driveSettingsPage is built afresh on each visit, so it shows what is true
+// now rather than when the main page was made.
+func (u *ui) driveSettingsPage() *adw.NavigationPage {
+	prefs := adw.NewPreferencesPage()
+
+	files := adw.NewPreferencesGroup()
+	files.SetTitle("In Files")
+	files.SetDescription("Read-only for now: open and copy files, but not change them.")
+
+	show := adw.NewSwitchRow()
+	show.SetTitle("Show in the sidebar")
+	show.SetSubtitle("As " + places.Label + ", opened without asking for a password")
+	show.SetActive(u.prefs.ShowInFiles)
+	files.Add(show)
+
+	// The switch follows the outcome, not the click: if the keyring or the
+	// bookmarks refuse, it goes back. syncing keeps that move from being
+	// taken as another click.
+	syncing := false
+	show.ConnectAfter("notify::active", func() {
+		if syncing {
+			return
+		}
+
+		show.SetSensitive(false)
+
+		u.applyShowInFiles(show.Active(), true, func(shown bool) {
+			show.SetSensitive(true)
+
+			if shown != show.Active() {
+				syncing = true
+				show.SetActive(shown)
+				syncing = false
+			}
+		})
+	})
+
+	prefs.Add(files)
+
+	return u.page("Drive settings", scrolled(prefs))
+}

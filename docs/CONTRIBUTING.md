@@ -98,6 +98,47 @@ flatpak run org.flatpak.Builder --force-clean --user --install builddir \
     io.github.develonrails.Carbonate.yml
 ```
 
+### A development build beside the installed one
+
+`io.github.develonrails.Carbonate.Devel.yml` builds the same app under its own
+ID, so it runs next to an installed Carbonate with its own sandbox, session,
+keyring entry and bus name. Give it another port before the first start, or
+the two bridges fight over 8080:
+
+```sh
+d=~/.var/app/io.github.develonrails.Carbonate.Devel/config/carbonate
+mkdir -p "$d" && echo '{"address":"127.0.0.1:8081"}' > "$d/window.json"
+flatpak run org.flatpak.Builder --force-clean --user --install builddir-devel \
+    io.github.develonrails.Carbonate.Devel.yml
+```
+
+The window takes its application ID from `main.appID`, which the Devel
+manifest sets with `-ldflags`; inside a Flatpak it must match the app ID or
+the sandbox refuses the bus name.
+
+### The Drive helper
+
+`drive-helper/` is TypeScript, around Proton's Drive SDK, and needs Node 24 or
+later:
+
+```sh
+cd drive-helper
+npm ci --ignore-scripts
+npm run check        # type check; esbuild does not
+npm run build        # dist/drive-helper.mjs
+```
+
+Outside the Flatpak the window looks for `node` on the PATH and
+`drive-helper.mjs` beside its executable; `CARBONATE_NODE` and
+`CARBONATE_DRIVE_HELPER` point elsewhere. Inside, both manifests build it
+offline from `build/flatpak/drive-helper-sources.json`. After changing the
+helper's dependencies, regenerate that list — CI fails until it matches the
+lockfile:
+
+```sh
+python3 build/flatpak/node-sources.py
+```
+
 Flathub builds with no network, so every dependency is listed in
 `build/flatpak/go.mod.yml` as a module zip and unpacked into `vendor/`. After
 changing a dependency, regenerate it:

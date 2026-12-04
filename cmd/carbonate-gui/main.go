@@ -13,7 +13,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -28,7 +27,10 @@ import (
 	"github.com/develonrails/carbonate/internal/session"
 )
 
-const appID = "io.github.develonrails.Carbonate"
+// appID is a variable so that a development build can run beside the real one
+// under its own ID: -ldflags "-X main.appID=io.github.develonrails.Carbonate.Devel".
+// Inside a Flatpak it must match the app ID, or the sandbox refuses the bus name.
+var appID = "io.github.develonrails.Carbonate"
 
 func main() {
 	background, args := takeBackgroundFlag(os.Args)
@@ -42,16 +44,25 @@ func main() {
 
 	app.ConnectActivate(func() {
 		if window == nil {
+			loadStyle()
+
 			window = newUI(app, background)
-		}
 
-		// Started at login: serve, and stay off the screen. GApplication
-		// would otherwise quit an application with no window, so it is held
-		// open explicitly.
-		if window.hidden {
-			app.Hold()
+			// Started at login: serve, and stay off the screen. GApplication
+			// would otherwise quit an application with no window, so it is
+			// held open explicitly.
+			//
+			// Only this first activation is the login start. Any later one
+			// is a person asking for the window — from the launcher, or the
+			// system's list of background apps — and must get it. Checking
+			// hidden on every activation left a bridge started at login
+			// with no way to open its window at all.
+			if window.hidden {
+				window.held = true
+				app.Hold()
 
-			return
+				return
+			}
 		}
 
 		window.show()
@@ -142,7 +153,24 @@ type ui struct {
 	// moment anything needs a person.
 	hidden bool
 
+	// held is set while the application holds itself open for a start at
+	// login. Once the window is on screen it keeps the application alive
+	// on its own, so the hold is given back.
+	held bool
+
+	// services are the rows to connect calendar and contacts, and Drive.
+	services map[proton.Service]*serviceRow
+
+	// bridgeGroups only mean anything while calendar and contacts are
+	// connected, and are hidden otherwise. startBridge starts serving.
+	bridgeGroups []*adw.PreferencesGroup
+	startBridge  func()
+
+	// driveSettings leads to Drive's own page, shown while Drive is connected.
+	driveSettings *adw.PreferencesGroup
+
 	bridgePassword *adw.ActionRow
+	usernameRow    *adw.ActionRow
 	calendarRow    *adw.ActionRow
 	contactsRow    *adw.ActionRow
 	watch          *adw.ComboRow
@@ -160,6 +188,16 @@ func newUI(app *adw.Application, background bool) *ui {
 	u.window.SetIconName(appID)
 
 	u.installActions()
+
+	// Drive can stop on its own — Proton ending the session, the helper
+	// failing — and its row is where that has to show.
+	u.bridge.setOnDriveProblem(func(message string) {
+		glib.IdleAdd(func() {
+			if row := u.services[proton.Drive]; row != nil {
+				row.render(message)
+			}
+		})
+	})
 
 	// Closing the window is not always quitting. Someone who asked for the
 	// bridge to keep serving means the button to mean "put it away", and a
@@ -183,10 +221,13 @@ func newUI(app *adw.Application, background bool) *ui {
 
 	// A stored session only needs unlocking; a fresh one needs a Proton login.
 	if u.bridge.hasSession() {
-		u.pages.Push(u.unlockPage())
+		// The keyring usually has the password, so the first thing shown is
+		// that it is being opened — not a password field that is gone again a
+		// second later. The field is for when the keyring cannot help.
+		u.pages.Push(u.openingPage())
 		u.unlockFromKeyring()
 	} else {
-		u.pages.Push(u.loginPage())
+		u.pages.Push(u.homePage(false))
 
 		// Nothing to start from, so there is nothing to be quiet about.
 		u.reveal()
@@ -205,9 +246,7 @@ func (u *ui) reveal() {
 		return
 	}
 
-	u.hidden = false
-
-	u.window.Present()
+	u.show()
 }
 
 // offlineGrace is how long a start at login waits for Proton to become
@@ -238,18 +277,25 @@ const offlineRetryMax = 15 * time.Second
 func (u *ui) unlockFromKeyring() {
 	password, found, err := session.Recall(u.bridge.sessionPath())
 	if err != nil || !found {
-		u.reveal()
+		u.askForPassword()
 
 		return
 	}
 
 	go func() {
+		// Opening is local: a wrong or stale password is the only failure,
+		// and asking for the right one is the answer to it.
+		if err := u.bridge.open(password); err != nil {
+			glib.IdleAdd(u.askForPassword)
+
+			return
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), offlineGrace)
 		defer cancel()
 
-		// The session opened, or unlock would not have got as far as
-		// Proton: from here only connecting is retried.
-		err := u.bridge.unlock(ctx, password)
+		// From here only connecting is retried, while the network comes up.
+		err := u.bridge.connect(ctx)
 		for delay := time.Second; proton.Offline(err); delay = min(2*delay, offlineRetryMax) {
 			if !wait(ctx, delay) {
 				break
@@ -258,16 +304,57 @@ func (u *ui) unlockFromKeyring() {
 			err = u.bridge.connect(ctx)
 		}
 
-		if err != nil {
-			glib.IdleAdd(func() { u.reveal() })
+		u.afterUnlock(ctx, err, true)
+	}()
+}
 
-			return
+// askForPassword replaces the opening page with the unlock page, and shows
+// the window: a start at login that needs a password needs a person.
+func (u *ui) askForPassword() {
+	u.showServing(u.unlockPage())
+	u.reveal()
+}
+
+// openingPage is shown while the stored sessions are opened with the
+// password from the keyring.
+func (u *ui) openingPage() *adw.NavigationPage {
+	spinner := adw.NewSpinner()
+	spinner.SetSizeRequest(32, 32)
+	spinner.SetHAlign(gtk.AlignCenter)
+
+	status := adw.NewStatusPage()
+	status.SetTitle("Opening…")
+	status.SetDescription("Connecting to Proton")
+	status.SetChild(spinner)
+
+	return u.page("Carbonate", status)
+}
+
+// afterUnlock shows the main page once the stored sessions are open, with
+// whatever did not come back marked on its own row. A problem with either is
+// something a person has to see, so the window comes out of hiding for it.
+func (u *ui) afterUnlock(ctx context.Context, connectErr error, andStart bool) {
+	// About to serve, the helper checks the Drive session itself as it
+	// starts; checking it here as well would refresh it twice. Only a window
+	// that is not about to serve checks it now, to say whether it works.
+	var driveErr error
+	if !andStart {
+		driveErr = u.bridge.checkDrive(ctx)
+	}
+
+	glib.IdleAdd(func() {
+		u.showServing(u.homePage(andStart && u.bridge.servable()))
+
+		if connectErr != nil {
+			u.services[proton.CalendarContacts].render(friendly(connectErr))
+			u.reveal()
 		}
 
-		glib.IdleAdd(func() {
-			u.showServing(u.servePage(password, true))
-		})
-	}()
+		if driveErr != nil {
+			u.services[proton.Drive].render(friendly(driveErr))
+			u.reveal()
+		}
+	})
 }
 
 // remember keeps the bridge password for next time, and says so when it
@@ -288,14 +375,20 @@ func (u *ui) showServing(page *adw.NavigationPage) {
 	u.pages.Replace([]*adw.NavigationPage{page})
 }
 
+// show puts the window on screen, whether or not carbonate started hidden.
 func (u *ui) show() {
+	u.hidden = false
+
+	if u.held {
+		u.held = false
+		u.app.Release()
+	}
+
 	u.window.Present()
 }
 
 // say reports progress, from any goroutine.
 //
-// A toast rather than a label: it is the thing that just happened, and it
-// should not sit on screen afterwards pretending to describe the present.
 // A toast is also one line, cut short where it runs out, so this is for what
 // fits on one. Anything that may not — an error, above all — goes to fail.
 func (u *ui) say(format string, args ...any) {
@@ -348,9 +441,14 @@ func (u *ui) installActions() {
 	quit := gio.NewSimpleAction("quit", nil)
 	quit.ConnectActivate(func(*glibv2.Variant) {
 		// Stop serving before going, rather than leaving the session locked
-		// by a process that is on its way out.
-		u.bridge.stop()
-		u.app.Quit()
+		// by a process that is on its way out — off GTK's thread, so the
+		// window does not freeze on the way; the application stays alive
+		// until the quit comes back round.
+		go func() {
+			u.bridge.stop()
+
+			glib.IdleAdd(func() { u.app.Quit() })
+		}()
 	})
 	u.app.AddAction(quit)
 
@@ -448,107 +546,13 @@ func primary(label string) *gtk.Button {
 	return b
 }
 
-// loginPage signs in to Proton for the first time.
-//
-// Only the two things everyone has are shown; a second factor and a separate
-// mailbox password are folded away, because most accounts have neither and a
-// form of four secrets reads as four things you are expected to know.
-//
-// Human verification has no field at all. Whether Proton wants it is only
-// known once it has been asked, so the window asks then, in a dialog.
-func (u *ui) loginPage() *adw.NavigationPage {
-	prefs := adw.NewPreferencesPage()
-
-	account := adw.NewPreferencesGroup()
-	account.SetTitle("Proton account")
-	account.SetDescription("Your Proton password is used once, to sign in. It is not stored.")
-
-	username := adw.NewEntryRow()
-	username.SetTitle("Proton address")
-
-	password := adw.NewPasswordEntryRow()
-	password.SetTitle("Password")
-
-	account.Add(username)
-	account.Add(password)
-
-	extras := adw.NewPreferencesGroup()
-
-	more := adw.NewExpanderRow()
-	more.SetTitle("If your account needs more")
-	more.SetSubtitle("Two-factor code, separate mailbox password")
-
-	twoFactor := adw.NewEntryRow()
-	twoFactor.SetTitle("Two-factor code")
-
-	mailbox := adw.NewPasswordEntryRow()
-	mailbox.SetTitle("Mailbox password, if separate")
-
-	more.AddRow(twoFactor)
-	more.AddRow(mailbox)
-	extras.Add(more)
-
-	button := primary("Sign in")
-
-	box := gtk.NewBox(gtk.OrientationVertical, 0)
-	box.Append(prefs)
-	prefs.Add(account)
-	prefs.Add(extras)
-
-	buttons := adw.NewPreferencesGroup()
-	buttons.Add(button)
-	prefs.Add(buttons)
-
-	button.ConnectClicked(func() {
-		// Read here, on GTK's thread: the login runs on another, and GTK is
-		// not to be touched from there.
-		user, pass := username.Text(), password.Text()
-		code, mailboxPassword := twoFactor.Text(), mailbox.Text()
-
-		if user == "" || pass == "" {
-			u.say("Fill in your Proton address and password.")
-
-			return
-		}
-
-		button.SetSensitive(false)
-		u.say("Signing in…")
-
-		go func() {
-			defer glib.IdleAdd(func() { button.SetSensitive(true) })
-
-			bridgePassword, err := u.bridge.login(context.Background(), user, []byte(pass),
-				code, mailboxPassword, u)
-
-			switch {
-			case errors.Is(err, errCancelled):
-				u.say("Sign-in cancelled.")
-
-				return
-			case err != nil:
-				u.fail("Could not sign in", err)
-
-				return
-			}
-
-			u.remember(bridgePassword)
-
-			glib.IdleAdd(func() {
-				u.showServing(u.servePage(bridgePassword, false))
-			})
-		}()
-	})
-
-	return u.page("Carbonate", scrolled(box))
-}
-
 // unlockPage opens a session that already exists.
 func (u *ui) unlockPage() *adw.NavigationPage {
 	prefs := adw.NewPreferencesPage()
 
 	group := adw.NewPreferencesGroup()
 	group.SetTitle("Unlock")
-	group.SetDescription("The bridge password is the one Carbonate gave you when you signed in — not your Proton password.")
+	group.SetDescription("The bridge password is the one Carbonate gave you when you first connected — not your Proton password.")
 
 	password := adw.NewPasswordEntryRow()
 	password.SetTitle("Bridge password")
@@ -563,11 +567,11 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 	// asking for. Filed under the other account it is also for, it reads as
 	// something for somebody else, and they stay stuck.
 	other := adw.NewPreferencesGroup()
-	other.SetTitle("Lost it, or signing in as someone else?")
+	other.SetTitle("Lost it, or connecting someone else?")
 
 	forget := adw.NewActionRow()
-	forget.SetTitle("Sign in to Proton again")
-	forget.SetSubtitle("Gets you a new bridge password. Your calendar apps will need the new one.")
+	forget.SetTitle("Start over")
+	forget.SetSubtitle("Connect to Proton again and get a new bridge password. Your calendar apps will need the new one.")
 	forget.SetActivatable(true)
 	forget.AddSuffix(gtk.NewImageFromIconName("go-next-symbolic"))
 	other.Add(forget)
@@ -590,7 +594,7 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 		go func() {
 			defer glib.IdleAdd(func() { unlock.SetSensitive(true) })
 
-			if err := u.bridge.unlock(context.Background(), entered); err != nil {
+			if err := u.bridge.open(entered); err != nil {
 				u.fail("Could not unlock", err)
 
 				return
@@ -598,7 +602,8 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 
 			u.remember(entered)
 
-			glib.IdleAdd(func() { u.showServing(u.servePage(entered, false)) })
+			ctx := context.Background()
+			u.afterUnlock(ctx, u.bridge.connect(ctx), false)
 		}()
 	}
 
@@ -610,25 +615,32 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 	// every configured client will then reject. Saying so first is the whole
 	// point of asking.
 	forget.ConnectActivated(func() {
-		dialog := adw.NewAlertDialog("Sign in to Proton again?",
-			"This forgets the Proton session stored on this computer.\n\n"+
-				"You will need your Proton password again, and Carbonate will give you a new bridge password — "+
+		dialog := adw.NewAlertDialog("Start over?",
+			"This forgets the Proton connections stored on this computer.\n\n"+
+				"You will connect again in your browser, and Carbonate will give you a new bridge password — "+
 				"every calendar and contacts app you have set up will stop working until you enter the new one.")
 
 		dialog.AddResponse("cancel", "Cancel")
-		dialog.AddResponse("forget", "Sign in again")
+		dialog.AddResponse("forget", "Start over")
 		dialog.SetResponseAppearance("forget", adw.ResponseDestructive)
 		dialog.SetDefaultResponse("cancel")
 		dialog.SetCloseResponse("cancel")
 
 		dialog.ConnectResponse(func(response string) {
 			if response == "forget" {
-				// The stored password opens a session that is about to be
-				// replaced, so leaving it behind would only confuse the next
-				// unlock.
-				_ = session.Forget(u.bridge.sessionPath())
+				// Without the bridge password the sessions cannot be opened,
+				// so they cannot be signed out either: they are dropped here
+				// and Proton expires them in time.
+				if u.prefs.ShowInFiles {
+					u.applyShowInFiles(false, false, nil)
+				}
 
-				u.pages.Push(u.loginPage())
+				// forgetAll stops the bridge, which waits on the helper.
+				go func() {
+					u.bridge.forgetAll()
+
+					glib.IdleAdd(func() { u.showServing(u.homePage(false)) })
+				}()
 			}
 		})
 
@@ -638,68 +650,186 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 	return u.page("Carbonate", scrolled(prefs))
 }
 
-// servePage starts and stops the server and shows what to type into a client.
-func (u *ui) servePage(bridgePassword string, andStart bool) *adw.NavigationPage {
+// homePage is the main page, kept to what a person looks at day to day: the
+// Proton services and their Connect buttons, and — once calendar and contacts
+// are connected — the bridge as one switch. What it takes to set up a client
+// is a page further on, out of the way once that is done.
+func (u *ui) homePage(andStart bool) *adw.NavigationPage {
+	prefs := adw.NewPreferencesPage()
+	prefs.Add(u.heroGroup())
+	prefs.Add(u.servicesGroup())
+
+	bridgeGroup := adw.NewPreferencesGroup()
+	bridgeGroup.SetTitle("Bridge")
+
+	power := adw.NewSwitchRow()
+	power.SetTitle("Serve to your apps")
+	power.SetSubtitle("Stopped")
+	bridgeGroup.Add(power)
+
+	settingsRow := adw.NewActionRow()
+	settingsRow.SetTitle("Bridge settings")
+	settingsRow.SetSubtitle("Address, password, and how to set up your apps")
+	settingsRow.SetActivatable(true)
+	settingsRow.AddSuffix(gtk.NewImageFromIconName("go-next-symbolic"))
+	bridgeGroup.Add(settingsRow)
+
+	prefs.Add(bridgeGroup)
+
+	u.driveSettings = u.driveGroup()
+	prefs.Add(u.driveSettings)
+
+	prefs.Add(u.footnoteGroup())
+
+	u.bridgeGroups = []*adw.PreferencesGroup{bridgeGroup}
+
+	settings, address := u.bridgeSettingsPage()
+	settingsRow.ConnectActivated(func() { u.pages.Push(settings) })
+
+	// The switch says what is true, not what was asked: it is moved back if
+	// starting fails. syncing keeps those moves from being taken as clicks.
+	syncing := false
+	setPower := func(on bool, status string) {
+		syncing = true
+		power.SetActive(on)
+		syncing = false
+		power.SetSubtitle(status)
+	}
+
+	start := func() {
+		addr := address.Text()
+		every := watchChoices[u.watch.Selected()].every
+
+		if addr != u.prefs.Address {
+			u.prefs.Address = addr
+			_ = u.prefs.save()
+		}
+
+		power.SetSensitive(false)
+		power.SetSubtitle("Starting…")
+
+		go func() {
+			err := u.bridge.start(addr, u.activity, every)
+
+			glib.IdleAdd(func() {
+				power.SetSensitive(true)
+
+				if err != nil {
+					setPower(false, "Could not start")
+					u.fail("Could not start", err)
+
+					return
+				}
+
+				setPower(true, "Running on "+addr)
+
+				// The address, the account or the bridge password may have
+				// changed since the bookmark was made; it follows them.
+				if u.prefs.ShowInFiles && u.bridge.driveAccount() != "" {
+					u.applyShowInFiles(true, false, nil)
+				}
+				address.SetSensitive(false)
+				u.watch.SetSensitive(false)
+			})
+		}()
+	}
+
+	// stop can take a while: the helper is given time to leave on its own —
+	// a start under way up to 15 s, then the helper itself — and none of that
+	// may happen on GTK's thread, which would leave the window frozen for as
+	// long as it lasts.
+	stop := func() {
+		power.SetSensitive(false)
+		power.SetSubtitle("Stopping…")
+
+		go func() {
+			u.bridge.stop()
+
+			glib.IdleAdd(func() {
+				power.SetSensitive(true)
+				setPower(false, "Stopped")
+				address.SetSensitive(true)
+				u.watch.SetSensitive(true)
+			})
+		}()
+	}
+
+	power.ConnectAfter("notify::active", func() {
+		if syncing {
+			return
+		}
+
+		switch {
+		case power.Active() && !u.bridge.running():
+			start()
+		case !power.Active() && u.bridge.running():
+			stop()
+		}
+	})
+
+	if u.bridge.running() {
+		setPower(true, "Running on "+u.prefs.listenOn())
+	}
+
+	u.startBridge = func() {
+		if !u.bridge.running() {
+			setPower(true, "Starting…")
+			start()
+		}
+	}
+
+	u.refreshBridge(andStart)
+
+	return u.page("Carbonate", scrolled(prefs))
+}
+
+// bridgeSettingsPage holds everything needed once, to set up a client: the
+// address, the credentials, and how often Proton is checked. It returns the
+// address entry too, which the switch on the main page reads when starting.
+func (u *ui) bridgeSettingsPage() (*adw.NavigationPage, *adw.EntryRow) {
 	prefs := adw.NewPreferencesPage()
 
-	running := adw.NewPreferencesGroup()
-	running.SetTitle("Bridge")
+	listen := adw.NewPreferencesGroup()
+	listen.SetTitle("Address")
+	listen.SetDescription("Change it while the bridge is stopped.")
 
 	address := adw.NewEntryRow()
 	address.SetTitle("Listen on")
 	address.SetText(u.prefs.listenOn())
-	running.Add(address)
+	listen.Add(address)
 
-	toggle := primary("Start")
-
-	buttons := adw.NewPreferencesGroup()
-	buttons.Add(toggle)
-
-	// Two passwords is the thing newcomers get wrong, so the group says which
-	// one this is before showing it. Proton's password signs in to Proton, is
-	// used once, and is never stored; the bridge password is one carbonate
-	// invented, and is the only one a calendar app ever sees.
+	// Two passwords is the thing newcomers get wrong, so the one line there is
+	// room for says which one this is.
 	details := adw.NewPreferencesGroup()
 	details.SetTitle("Set up your calendar app")
+	// What GNOME Online Accounts gets wrong for people, in the one line there
+	// is room for: the username is the whole address, and a bare server
+	// address becomes https://, which then reads as a missing WebDAV endpoint.
+	details.SetDescription("Use your full Proton address and the bridge password. In GNOME Online Accounts, type the http:// yourself.")
 
-	// The second paragraph is what GNOME Online Accounts gets wrong for
-	// people: it turns a bare address into https://, and then reports a
-	// missing WebDAV endpoint rather than a failed TLS handshake.
-	details.SetDescription(
-		"Your apps sign in to Carbonate, not to Proton. Use the username, bridge password and " +
-			"addresses below. The username is your full Proton address, not only the part before " +
-			"the @. The bridge password is one Carbonate made up: your Proton password will not work here.\n\n" +
-			"Type the http:// yourself. GNOME turns a bare address into https://, which Carbonate " +
-			"does not speak, and then says it cannot find a WebDAV endpoint.")
+	u.usernameRow = copyableRow(u, "Username", u.bridge.clientAccount())
+	u.bridgePassword = copyableRow(u, "Bridge password", u.bridge.currentPassword())
+	u.calendarRow = copyableRow(u, "Calendar address", "http://"+u.prefs.listenOn()+"/caldav/")
+	u.contactsRow = copyableRow(u, "Contacts address", "http://"+u.prefs.listenOn()+"/carddav/")
 
-	u.bridgePassword = copyableRow(u, "Bridge password", bridgePassword)
-	u.calendarRow = copyableRow(u, "Calendar address", "")
-	u.contactsRow = copyableRow(u, "Contacts address", "")
-
-	// The addresses follow from where the bridge will listen, so they are
-	// known before it starts. Leaving them empty until then read as there
-	// being no address at all.
-	showAddresses := func() {
-		addr := address.Text()
-		u.calendarRow.SetSubtitle("http://" + addr + "/caldav/")
-		u.contactsRow.SetSubtitle("http://" + addr + "/carddav/")
-	}
-
-	showAddresses()
-	address.ConnectChanged(showAddresses)
-
-	details.Add(copyableRow(u, "Username", u.bridge.account()))
+	details.Add(u.usernameRow)
 	details.Add(u.bridgePassword)
 	details.Add(u.calendarRow)
 	details.Add(u.contactsRow)
 
+	// The addresses follow from where the bridge will listen, so they are
+	// known before it starts, and follow the field as it is edited.
+	address.ConnectChanged(func() {
+		u.calendarRow.SetSubtitle("http://" + address.Text() + "/caldav/")
+		u.contactsRow.SetSubtitle("http://" + address.Text() + "/carddav/")
+	})
+
 	// How often carbonate looks at Proton by itself. See watchChoices.
 	checking := adw.NewPreferencesGroup()
 	checking.SetTitle("Checking Proton")
-	checking.SetDescription(
-		"Your calendar app decides how often it looks for new events — GNOME Calendar checks every 30 minutes " +
-			"by default, and Carbonate cannot hurry it. This is how often Carbonate looks, so that a change " +
-			"coming from Proton shows up in Activity straight away.")
+	// It cannot make a calendar app sync sooner — CalDAV has no way to
+	// hurry one — only make a change from Proton show up in Activity.
+	checking.SetDescription("How often Carbonate looks for changes. Your apps sync on their own schedule.")
 
 	labels := make([]string, len(watchChoices))
 	for i, c := range watchChoices {
@@ -720,62 +850,34 @@ func (u *ui) servePage(bridgePassword string, andStart bool) *adw.NavigationPage
 	activityRow.ConnectActivated(func() { u.pages.Push(u.activityPage()) })
 	checking.Add(activityRow)
 
-	prefs.Add(running)
-	prefs.Add(buttons)
+	prefs.Add(listen)
 	prefs.Add(details)
 	prefs.Add(checking)
 
-	start := func() {
-		if u.bridge.running() {
-			u.bridge.stop()
-			toggle.SetLabel("Start")
-			toggle.AddCSSClass("suggested-action")
-			address.SetSensitive(true)
-			u.watch.SetSensitive(true)
-			u.say("Stopped.")
+	return u.page("Bridge settings", scrolled(prefs)), address
+}
 
-			return
-		}
+// refreshBridge shows the bridge while there is something to serve, and
+// starts it when asked: after connecting, after a start at login, after an
+// unlock from the keyring — the only reasons those are worth having.
+func (u *ui) refreshBridge(andStart bool) {
+	servable := u.bridge.servable()
 
-		addr := address.Text()
-		every := watchChoices[u.watch.Selected()].every
-
-		if addr != u.prefs.Address {
-			u.prefs.Address = addr
-			_ = u.prefs.save()
-		}
-
-		toggle.SetSensitive(false)
-
-		go func() {
-			defer glib.IdleAdd(func() { toggle.SetSensitive(true) })
-
-			if err := u.bridge.start(addr, u.activity, every); err != nil {
-				u.fail("Could not start", err)
-
-				return
-			}
-
-			glib.IdleAdd(func() {
-				toggle.SetLabel("Stop")
-				toggle.RemoveCSSClass("suggested-action")
-				address.SetSensitive(false)
-				u.watch.SetSensitive(false)
-			})
-
-			u.say("Serving as %s.", u.bridge.account())
-		}()
+	if u.driveSettings != nil {
+		u.driveSettings.SetVisible(u.bridge.driveAccount() != "")
 	}
 
-	toggle.ConnectClicked(start)
-
-	// Started at login, or unlocked from the keyring: serve without being
-	// asked, which is the only reason either of those is worth having.
-	if andStart {
-		start()
+	for _, g := range u.bridgeGroups {
+		g.SetVisible(servable)
 	}
 
-	return u.page("Carbonate", scrolled(prefs))
+	if u.usernameRow != nil {
+		u.usernameRow.SetSubtitle(u.bridge.clientAccount())
+	}
+
+	if servable && andStart && u.startBridge != nil {
+		u.startBridge()
+	}
 }
 
 // copyableRow shows a value with a button that copies it, since every one of

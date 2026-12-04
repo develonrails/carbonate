@@ -1,0 +1,135 @@
+[
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@boltffi/runtime/-/runtime-0.32.1.tgz",
+    "sha512": "a9506c25fd9ec717167bf13072e9e1f5d3e432376ad910538487d07d537d91b0900f3941f79a65e7b11f579a44c8fe4559de19b7c31ac947cb3667c36ab4c407",
+    "dest": "npm-tarballs",
+    "dest-filename": "boltffi-runtime-0.32.1.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@noble/hashes/-/hashes-2.4.0.tgz",
+    "sha512": "5f95da5566480424fb1c76469b923b6505c3c0b1be6c65ee4ab310016fbb66f97cee1d6499cd5907555244972951fa14ac6429e05928c66e6467e32cf9a5be78",
+    "dest": "npm-tarballs",
+    "dest-filename": "noble-hashes-2.4.0.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@openpgp/web-stream-tools/-/web-stream-tools-0.3.1.tgz",
+    "sha512": "115f954380ebf1bf899a51a773be052e0c7b1212f2c9d3abe23eace87a7edac71087ab0b40cb3687ed68118508b255dc40f89c58a1b9650c7efddb9ad1d80f58",
+    "dest": "npm-tarballs",
+    "dest-filename": "openpgp-web-stream-tools-0.3.1.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@protontech/crypto/-/crypto-2.2.0.tgz",
+    "sha512": "5a3a0d04c9f4ecbc67604e902e09e212735f3f40299afaa08bc3f8f2e745b6f0318529d5c221ea997c4c6951c9c4145a25ebff0e538a27aece1988fedf21983c",
+    "dest": "npm-tarballs",
+    "dest-filename": "protontech-crypto-2.2.0.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@protontech/drive-sdk/-/drive-sdk-0.25.0.tgz",
+    "sha512": "2bbf70d39e47bb9d523dcfaf7408960e33dadd0279c0ec0b09b19f4ee1559d6b262fcc22d3f7fed567f5c68df16b6a70404aaa39999788579fef938aa86a26c5",
+    "dest": "npm-tarballs",
+    "dest-filename": "protontech-drive-sdk-0.25.0.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@types/node/-/node-24.19.4.tgz",
+    "sha512": "b34e2876547792c26b2eeed02e2fa975d9162c3d119926dc3fd2ae5a7dbfa3340a029fd8830042ffac7d9098fcc80cd99c63dfc5e3e6ef39bb9f2b153c245a83",
+    "dest": "npm-tarballs",
+    "dest-filename": "types-node-24.19.4.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@xmldom/xmldom/-/xmldom-0.9.12.tgz",
+    "sha512": "e405e3adc302953af23def4b819af2829075963eecd12f44d3e5be0076952805721da9da7caf3a88f4af1b9c47552a7f8c2f951f5517bb44c0126636efdc47ec",
+    "dest": "npm-tarballs",
+    "dest-filename": "xmldom-xmldom-0.9.12.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/bcryptjs/-/bcryptjs-3.0.3.tgz",
+    "sha512": "1a5179c0f5a749afd7e4b28cd68d30cf4b2e5c820dcf588744bbd34beb0bca2ed73db7b9c9c9982370e566a546659b43825e0399ab0583b80e0772586e9855e6",
+    "dest": "npm-tarballs",
+    "dest-filename": "bcryptjs-3.0.3.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/comlink/-/comlink-4.4.2.tgz",
+    "sha512": "3b119dbc1989b8d29208c3b83539752f8ed5469eb19f6c06e05ff6858cc1ead8826fbd3da2d3b1b446024af2bcd0fb633837d75d9bbc76cf8dc399150a3a9dda",
+    "dest": "npm-tarballs",
+    "dest-filename": "comlink-4.4.2.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/core-js/-/core-js-3.51.0.tgz",
+    "sha512": "edb0cac7fe639b9331cec5f173dde0e99dbee19b2e4ff31d76b7d19930c9340916b1858753c115344b018881169cc00c08732645f5048e4ba8de378d04e20747",
+    "dest": "npm-tarballs",
+    "dest-filename": "core-js-3.51.0.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/dedent/-/dedent-1.5.1.tgz",
+    "sha512": "f8bc56f8a2d6c6edc75b7336c36ca6a70b6a3eba9847353c7ea8ba161775f1f0402ded796e524f23f238f941ef78c546ea526a07824d778506d12e5c9d51f022",
+    "dest": "npm-tarballs",
+    "dest-filename": "dedent-1.5.1.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/esbuild-wasm/-/esbuild-wasm-0.25.12.tgz",
+    "sha512": "ad9aa48cbdd8e85c0ba521f32e7684cbc3eceaf782368d6465af4439f26f996b41ab97491f88958df98e3ba32592ff41d2db7d5853c599bfd5c658093a7b9e36",
+    "dest": "npm-tarballs",
+    "dest-filename": "esbuild-wasm-0.25.12.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/exifreader/-/exifreader-4.57.0.tgz",
+    "sha512": "87b616d3204431ed89038c53a462ab1e86192b8bb29704dc9aa00695c2417514ff5ef25d6c767dad56b42621bc98ec1543784b4632d0b940c3e6d9e925c93b5b",
+    "dest": "npm-tarballs",
+    "dest-filename": "exifreader-4.57.0.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/ky/-/ky-2.2.0.tgz",
+    "sha512": "e3e07ade4c99b7e63cb27422506c9d2b5be063dc5840964487d2bf9c800812db3e818273cb5122030dc16caf31a5646e594a4def448d08c8ea4464e6ef9c7120",
+    "dest": "npm-tarballs",
+    "dest-filename": "ky-2.2.0.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/@protontech/openpgp/-/openpgp-6.3.1.tgz",
+    "sha512": "f8d51f9c5d2b6f0e79df1c13d3d61139bdd30668adba649280e131dde421f0b3b1ec200a433a3608b7ec6c1433eca15cdfe77d88c20c38a2eb2f37ab602b4b23",
+    "dest": "npm-tarballs",
+    "dest-filename": "openpgp-6.3.1.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/plural-forms/-/plural-forms-0.5.5.tgz",
+    "sha512": "ac9c38c69db68b3b1f24e56ab5ae47caf7a9da5477c4f90552d8fb77242da5ffc56f15225fb3d009a8d39f61070d1ca58b31f937f52aaa875f76edb62348eefa",
+    "dest": "npm-tarballs",
+    "dest-filename": "plural-forms-0.5.5.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/ttag/-/ttag-1.8.12.tgz",
+    "sha512": "6e0f08a83398d4cb49ad6981898f85ae5f13e5d843274d1dbb88c868387f5306e8f943f234fbc125c81f8a7fd6fb24cc10a2c4b383ef7bc61aca0cc908cbaf3a",
+    "dest": "npm-tarballs",
+    "dest-filename": "ttag-1.8.12.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+    "sha512": "8e5d6f6733c38a72ebf5e52ddc9feded5e8580d130f508ef04f772b33f4a7d00c3e357d0ac2d98e2f290762694a454f86d795bd511e12e9a7cc2d9ba3394e04b",
+    "dest": "npm-tarballs",
+    "dest-filename": "typescript-5.9.3.tgz"
+  },
+  {
+    "type": "file",
+    "url": "https://registry.npmjs.org/undici-types/-/undici-types-7.24.6.tgz",
+    "sha512": "591356fac2608f9381378ff42691c5aadab38696e75741ae07e3a8cc0f6008bedaf7ddd2994fb5241642ccb37162c6cc7c87832fe953b29843e6337937e9f4ce",
+    "dest": "npm-tarballs",
+    "dest-filename": "undici-types-7.24.6.tgz"
+  }
+]
