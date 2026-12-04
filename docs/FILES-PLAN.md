@@ -263,6 +263,53 @@ was for:
   - calendar discovery from the root, with Drive files on it, covered by
     `TestServerAddressAloneFindsBoth`.
 
+**Review, 4 December 2026.** Two independent reviews of PR #34, one on
+security and one on efficiency, led to these changes:
+
+- **Download slots.**
+  - The SDK frees a slot only when a download ends, fails or is aborted.
+  - Cancelling a `BufferedSeekableStream` always rejects (it locks itself),
+    and `getSeekableStream()` throws for revisions without block sizes after
+    the slot is taken.
+  - Every reader now carries its own `AbortController` and is ended by
+    aborting it.
+  - Writes wait for `drain` or `close`, so a client that hangs up frees the
+    reader.
+  - A reader that reached the end is never reused, because the SDK closes the
+    stream and a seek back reads nothing.
+  - The idle pool holds 4 readers. Chunks are cached per revision.
+  - At most 4 chunk fetches run at once.
+- **Whole files** (offset 0) go through `downloadToStream`. That is 20 blocks
+  per metadata request instead of one, and it checks the manifest
+  signature. Revisions the seekable route cannot read fall back to it.
+- **Idle.** After 5 minutes without a request the helper removes the event
+  scope. The next request catches up first and then resumes.
+- **Signed out.** Signed out by Proton, the helper exits instead of polling.
+  Connect starts a new helper. Only one helper runs per session.
+- **The helper's sandbox.** It runs through
+  `flatpak-spawn --sandbox --sandbox-expose=<dir>` under `env -i`. Verified
+  from outside:
+  - no bus socket;
+  - no `gtk-3.0`, no keyrings, no session files;
+  - one environment variable.
+
+  `--clear-env` does nothing in sandbox mode, and `--sandbox-expose-path`
+  does not mount the directory at the same path. The socket therefore lives
+  under `~/.var/app/ID/sandbox/`.
+- **The root.**
+  - Read-only with or without Drive.
+  - Refuses `PROPFIND` with infinite depth (403 `propfind-finite-depth`),
+    and refuses `LOCK`.
+  - Sends the Content-Type from Drive, so nothing is downloaded to sniff it.
+  - Serves files with `nosniff` and `CSP: sandbox`.
+  - Answers only to loopback hosts, against DNS rebinding.
+- **Names** that are not path segments (`..`, `/`, NUL) are dropped, both in
+  the helper and in Go.
+- **Moves** drop the listing the node was last seen in.
+- **Smaller fixes.** A linked bookmarks file is followed, not replaced. A
+  forked session that turns out unusable is signed out. The sign-in link is
+  taken off the clipboard. Helper output is read to the end before `Wait`.
+
 **Next: phase 2, writing**, on the test account only:
 
 - PUT, for a new file and for a new revision;
