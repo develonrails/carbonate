@@ -119,3 +119,53 @@ func TestGVfsAttributes(t *testing.T) {
 		t.Error("an address without a port was accepted")
 	}
 }
+
+func TestALinkedBookmarksFileIsFollowedNotReplaced(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FLATPAK_ID", "")
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	// The real file lives elsewhere, as with a dotfile manager.
+	real := filepath.Join(t.TempDir(), "bookmarks")
+	if err := os.WriteFile(real, []byte(others), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(dir, "gtk-3.0", "bookmarks")
+	os.MkdirAll(filepath.Dir(link), 0o700)
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	uri := URI("someone@proton.me", "127.0.0.1:8080")
+	if err := AddBookmark(uri, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("the link was replaced by a file")
+	}
+
+	got, _ := os.ReadFile(real)
+	if string(got) != others+uri+" Proton Drive\n" {
+		t.Errorf("the linked file now holds:\n%s", got)
+	}
+}
+
+func TestALinkThatCannotBeFollowedIsLeftAlone(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FLATPAK_ID", "")
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	link := filepath.Join(dir, "gtk-3.0", "bookmarks")
+	os.MkdirAll(filepath.Dir(link), 0o700)
+	os.Symlink("/nowhere/carbonate-test/bookmarks", link)
+
+	if err := AddBookmark(URI("someone@proton.me", "127.0.0.1:8080"), ""); err == nil {
+		t.Fatal("a link to nowhere was written over")
+	}
+
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("the link was replaced")
+	}
+}

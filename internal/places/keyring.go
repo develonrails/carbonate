@@ -128,6 +128,14 @@ func ForgetPassword(user, addr string) error {
 		var prompt dbus.ObjectPath
 		if err := conn.Object(secrets, item).Call("org.freedesktop.Secret.Item.Delete", 0).Store(&prompt); err != nil {
 			errs = append(errs, err)
+
+			continue
+		}
+
+		// A locked keyring answers with a prompt, and deletes nothing until
+		// it has been answered.
+		if prompt != noPrompt {
+			errs = append(errs, runPrompt(conn, prompt))
 		}
 	}
 

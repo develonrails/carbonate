@@ -200,11 +200,6 @@ func (f *Fork) Wait(ctx context.Context) (*session.Session, error) {
 		break
 	}
 
-	keyPassword, err := openForkPayload(f.key, res.Payload)
-	if err != nil {
-		return nil, fmt.Errorf("reading what the browser sent: %w", err)
-	}
-
 	m := newManager(f.version)
 	defer m.Close()
 
@@ -213,20 +208,35 @@ func (f *Fork) Wait(ctx context.Context) (*session.Session, error) {
 	c := m.NewClient(res.UID, res.AccessToken, res.RefreshToken)
 	defer c.Close()
 
+	keyPassword, err := openForkPayload(f.key, res.Payload)
+	if err != nil {
+		_ = c.AuthDelete(context.WithoutCancel(ctx))
+
+		return nil, fmt.Errorf("reading what the browser sent: %w", err)
+	}
+
 	// A fresh token should not need refreshing, but if it does the refresh
 	// token rotates, and the one stored has to be the new one.
 	c.AddAuthHandler(func(a api.Auth) { uid, refresh = a.UID, a.RefreshToken })
 
+	// From here the session exists at Proton. Should it turn out unusable,
+	// it is signed out rather than left in the account's list of devices.
+	abandon := func(err error) (*session.Session, error) {
+		_ = c.AuthDelete(context.WithoutCancel(ctx))
+
+		return nil, err
+	}
+
 	user, err := c.GetUser(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fetching the account: %w", err)
+		return abandon(fmt.Errorf("fetching the account: %w", err))
 	}
 
 	// Confirm now, rather than at the first sync, that what the browser sent
 	// opens the keys.
 	kr, err := user.Keys.Unlock(keyPassword, nil)
 	if err != nil || kr == nil || kr.CountDecryptionEntities() == 0 {
-		return nil, errors.New("the key password from the browser does not open this account's keys")
+		return abandon(errors.New("the key password from the browser does not open this account's keys"))
 	}
 
 	return &session.Session{

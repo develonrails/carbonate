@@ -334,7 +334,13 @@ func (u *ui) openingPage() *adw.NavigationPage {
 // whatever did not come back marked on its own row. A problem with either is
 // something a person has to see, so the window comes out of hiding for it.
 func (u *ui) afterUnlock(ctx context.Context, connectErr error, andStart bool) {
-	driveErr := u.bridge.checkDrive(ctx)
+	// About to serve, the helper checks the Drive session itself as it
+	// starts; checking it here as well would refresh it twice. Only a window
+	// that is not about to serve checks it now, to say whether it works.
+	var driveErr error
+	if !andStart {
+		driveErr = u.bridge.checkDrive(ctx)
+	}
 
 	glib.IdleAdd(func() {
 		u.showServing(u.homePage(andStart && u.bridge.servable()))

@@ -29,6 +29,11 @@ type serviceRow struct {
 	row     *adw.ActionRow
 	suffix  *gtk.Box
 	cancel  context.CancelFunc
+
+	// copied is set when the sign-in link went to the clipboard. The link
+	// carries the key the session comes back encrypted to; once signed in,
+	// or given up, it is taken off again.
+	copied bool
 }
 
 func (s *serviceRow) title() string {
@@ -196,6 +201,7 @@ func (s *serviceRow) waiting(link string) {
 	copyLink.SetSensitive(link != "")
 	copyLink.ConnectClicked(func() {
 		s.u.window.Clipboard().SetText(link)
+		s.copied = true
 		s.u.say("Sign-in link copied. It works once, for the next ten minutes.")
 	})
 	s.suffix.Append(copyLink)
@@ -226,6 +232,16 @@ func (s *serviceRow) connect() {
 		glib.IdleAdd(func() {
 			s.cancel = nil
 			cancel()
+
+			// Only if the clipboard is still ours: whatever the person copied
+			// since is theirs, and stays.
+			if s.copied {
+				s.copied = false
+
+				if clipboard := s.u.window.Clipboard(); clipboard.IsLocal() {
+					clipboard.SetText("")
+				}
+			}
 
 			switch {
 			case err != nil && ctx.Err() != nil:
@@ -315,7 +331,10 @@ func (s *serviceRow) confirmDisconnect() {
 				}
 
 				s.render("")
-				s.u.refreshBridge(false)
+
+				// Disconnecting the calendar stopped the bridge; Drive, if
+				// still connected, is served again on its own.
+				s.u.refreshBridge(s.service == proton.CalendarContacts)
 			})
 		}()
 	})

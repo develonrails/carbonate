@@ -95,6 +95,32 @@ func contains(list []string, s string) bool {
 	return false
 }
 
+// followLink returns where the bookmarks really are. Dotfile managers keep
+// them elsewhere and link them in; inside the Flatpak such a target is often
+// out of reach, and reading the link as a missing file — then renaming a new
+// one over it — would replace every bookmark with ours.
+func followLink(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("the bookmarks of Files (%s) are a link to a place Carbonate cannot reach; add Proton Drive to the sidebar by hand", path)
+	}
+
+	return target, nil
+}
+
 // AddBookmark puts uri in the sidebar as Label. previous, if not empty, is
 // a bookmark carbonate added before — for another port or account — and is
 // taken out, so a change of address does not leave a dead one behind.
@@ -112,7 +138,12 @@ func RemoveBookmark(uris ...string) error {
 }
 
 func editBookmarks(edit func(string) string) error {
-	path, err := BookmarksFile()
+	file, err := BookmarksFile()
+	if err != nil {
+		return err
+	}
+
+	path, err := followLink(file)
 	if err != nil {
 		return err
 	}

@@ -42,6 +42,12 @@ type bridge struct {
 	helper   *drive.Helper
 	activity io.Writer
 
+	// driveStarting, driveRun and driveCancel keep to one helper at a time;
+	// see startDrive.
+	driveStarting bool
+	driveRun      int
+	driveCancel   context.CancelFunc
+
 	// onDriveProblem tells the window that Drive stopped working, in words
 	// for its row.
 	onDriveProblem func(string)
@@ -163,6 +169,9 @@ func (b *bridge) connectService(ctx context.Context, service proton.Service, onU
 	b.mu.Unlock()
 
 	if service == proton.Drive {
+		// A helper still running holds the old session — or none, signed
+		// out by Proton. The new one needs a helper of its own.
+		b.stopDrive()
 		go b.startDrive()
 
 		return fresh, nil
@@ -449,14 +458,37 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 // startDrive starts the Drive helper, if Drive is connected and the bridge
 // is serving. While it runs, the helper owns the Drive session: every token
 // Proton rotates comes back here and is stored before anything else happens.
+//
+// Only one helper may hold a session: two would refresh the same token and
+// sign each other out. driveRun counts starts and stops, so a start that
+// finishes after a stop — or after another start — knows it lost, and goes.
 func (b *bridge) startDrive() {
 	b.mu.Lock()
-	sess, serving, running, activity := b.driveSess, b.cancel != nil, b.helper != nil, b.activity
-	b.mu.Unlock()
+	sess, serving, activity := b.driveSess, b.cancel != nil, b.activity
 
-	if sess == nil || !serving || running {
+	if sess == nil || !serving || b.helper != nil || b.driveStarting {
+		b.mu.Unlock()
+
 		return
 	}
+
+	b.driveStarting = true
+	b.driveRun++
+	run := b.driveRun
+
+	ctx, cancel := context.WithCancel(context.Background())
+	b.driveCancel = cancel
+	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		if b.driveRun == run {
+			b.driveStarting = false
+			b.driveCancel = nil
+		}
+		b.mu.Unlock()
+		cancel()
+	}()
 
 	node, script, err := drive.Locate()
 	if err != nil {
@@ -466,34 +498,47 @@ func (b *bridge) startDrive() {
 	}
 
 	path := session.DrivePath(b.path)
+	signedOut := false
 
-	h, err := drive.Start(context.Background(), drive.Config{
+	h, err := drive.Start(ctx, drive.Config{
 		Node:    node,
 		Script:  script,
 		Session: sess,
 		OnSession: func(uid, refreshToken string) {
 			b.mu.Lock()
-			password := b.password
+			password, current := b.password, b.driveSess == sess
 			b.mu.Unlock()
+
+			// After a disconnect the session file is gone, and must stay
+			// gone: a late rotation is not a reason to write it back.
+			if !current {
+				return
+			}
 
 			if err := session.NewFile(path, password, sess).Update(uid, refreshToken); err != nil {
 				fmt.Fprintf(activity, "Drive: could not store the refreshed session: %v\n", err)
 			}
 		},
 		OnSignedOut: func() {
+			b.mu.Lock()
+			signedOut = true
+			b.mu.Unlock()
+
 			b.driveProblem("Proton has ended this connection. Connect again.")
 		},
 		Log: activity,
 	})
 	if err != nil {
-		b.driveProblem(err.Error())
+		if ctx.Err() == nil {
+			b.driveProblem(err.Error())
+		}
 
 		return
 	}
 
 	b.mu.Lock()
-	if b.cancel == nil || b.driveSess != sess {
-		// Stopped, or disconnected, while the helper was starting.
+	if b.driveRun != run || b.cancel == nil || b.driveSess != sess {
+		// Stopped, disconnected or started again while this one started.
 		b.mu.Unlock()
 		h.Close()
 
@@ -501,9 +546,9 @@ func (b *bridge) startDrive() {
 	}
 
 	b.helper = h
+	b.files.Set(drive.NewFS(h))
 	b.mu.Unlock()
 
-	b.files.Set(drive.NewFS(h))
 	fmt.Fprintln(activity, "Drive: serving your files")
 
 	go func() {
@@ -513,25 +558,33 @@ func (b *bridge) startDrive() {
 		unexpected := b.helper == h
 		if unexpected {
 			b.helper = nil
+			b.files.Set(nil)
 		}
+		quiet := signedOut
 		b.mu.Unlock()
 
-		if unexpected {
-			b.files.Set(nil)
+		// Signed out by Proton, the helper leaves on purpose, and its row
+		// already says why.
+		if unexpected && !quiet {
 			b.driveProblem("Drive stopped unexpectedly. Turn the bridge off and on to try again.")
 		}
 	}()
 }
 
-// stopDrive stops the helper. The session it leaves behind is the one it
-// last reported, already stored.
+// stopDrive stops the helper, or one still starting. The session it leaves
+// behind is the one it last reported, already stored.
 func (b *bridge) stopDrive() {
 	b.mu.Lock()
-	h := b.helper
-	b.helper = nil
+	h, cancel := b.helper, b.driveCancel
+	b.helper, b.driveCancel = nil, nil
+	b.driveStarting = false
+	b.driveRun++
+	b.files.Set(nil)
 	b.mu.Unlock()
 
-	b.files.Set(nil)
+	if cancel != nil {
+		cancel()
+	}
 
 	if h != nil {
 		h.Close()
