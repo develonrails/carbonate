@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -204,3 +206,79 @@ func TestReadOnlyFilesRefuseWithForbidden(t *testing.T) {
 type readOnlyFS struct{ webdav.FileSystem }
 
 func (readOnlyFS) ReadOnly() bool { return true }
+
+func TestRootWithoutDriveTakesNothing(t *testing.T) {
+	root := Root(nil, nil)
+
+	for _, method := range []string{http.MethodPut, "MKCOL", "LOCK"} {
+		rec := httptest.NewRecorder()
+		root.ServeHTTP(rec, httptest.NewRequest(method, "/upload.txt", strings.NewReader("x")))
+
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s with no Drive = %d; it must not be kept in memory", method, rec.Code)
+		}
+	}
+}
+
+func TestRootDeclinesInfiniteDepth(t *testing.T) {
+	root := Root(nil, nil)
+
+	for _, depth := range []string{"", "infinity", "Infinity"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("PROPFIND", "/", nil)
+		if depth != "" {
+			req.Header.Set("Depth", depth)
+		}
+
+		root.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "propfind-finite-depth") {
+			t.Errorf("PROPFIND with Depth %q = %d %q; one request must not walk all of Drive", depth, rec.Code, rec.Body.String())
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("PROPFIND", "/", nil)
+	req.Header.Set("Depth", "1")
+	root.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND with Depth 1 = %d", rec.Code)
+	}
+}
+
+func TestFilesAreServedSandboxed(t *testing.T) {
+	fs := webdav.NewMemFS()
+	f, _ := fs.OpenFile(context.Background(), "/page.html", os.O_CREATE|os.O_WRONLY, 0o644)
+	f.Write([]byte("<script>alert(1)</script>"))
+	f.Close()
+
+	rec := httptest.NewRecorder()
+	Root(fs, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/page.html", nil))
+
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Errorf("a file from Drive was served able to run as this origin: %v", rec.Header())
+	}
+}
+
+func TestOnlyTheBridgesOwnAddressIsAnswered(t *testing.T) {
+	handler := LocalOnly("127.0.0.1:8080", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+
+	for host, want := range map[string]int{
+		"127.0.0.1:8080":        http.StatusOK,
+		"localhost:8080":        http.StatusOK,
+		"[::1]:8080":            http.StatusOK,
+		"rebound.example:8080":  http.StatusForbidden,
+		"evil.example":          http.StatusForbidden,
+		"127.0.0.1.nip.io:8080": http.StatusForbidden,
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = host
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != want {
+			t.Errorf("Host %s = %d, want %d", host, rec.Code, want)
+		}
+	}
+}

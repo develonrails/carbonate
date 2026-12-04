@@ -63,7 +63,14 @@ func (h *Helper) Read(ctx context.Context, path string, offset int64) (io.ReadCl
 	return res.Body, nil
 }
 
+// metadataTimeout bounds a stat or a listing. A large folder the first time
+// can take a while — Proton is asked for it page by page — but not this long.
+const metadataTimeout = 2 * time.Minute
+
 func (h *Helper) get(ctx context.Context, endpoint, path string, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
+
 	res, err := h.request(ctx, endpoint, path, nil)
 	if err != nil {
 		return err

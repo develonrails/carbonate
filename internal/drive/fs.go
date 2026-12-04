@@ -65,7 +65,9 @@ func (f *FS) remember(dir string, entries []Entry) {
 	}
 
 	for _, e := range entries {
-		f.known[path.Join(dir, e.Name)] = knownEntry{e: e, seen: now}
+		if validName(e.Name) {
+			f.known[path.Join(dir, e.Name)] = knownEntry{e: e, seen: now}
+		}
 	}
 }
 
@@ -91,6 +93,14 @@ func (f *FS) stat(ctx context.Context, p string) (Entry, error) {
 
 func clean(name string) string {
 	return path.Clean("/" + name)
+}
+
+// validName keeps out what cannot be a path segment. Names in Drive are
+// end-to-end encrypted, so Proton cannot check them, and a folder called ".."
+// would send a WebDAV client walking the tree round in circles. The helper
+// leaves these out too; this does not rely on it.
+func validName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\x00")
 }
 
 func reserved(name string) bool {
@@ -126,7 +136,9 @@ func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode)
 		return nil, err
 	}
 
-	return &file{fs: f, ctx: context.WithoutCancel(ctx), path: clean(name), info: fi.(info)}, nil
+	// The request's own context: a client that hangs up ends what it asked
+	// the helper for, rather than leaving it to run to the end of the file.
+	return &file{fs: f, ctx: ctx, path: clean(name), info: fi.(info)}, nil
 }
 
 // ReadOnly tells the server to refuse changes before they reach WebDAV, which
@@ -211,7 +223,7 @@ func (f *file) Readdir(count int) ([]os.FileInfo, error) {
 
 	out := make([]os.FileInfo, 0, len(entries))
 	for _, e := range entries {
-		if f.path == "/" && Reserved[e.Name] {
+		if !validName(e.Name) || (f.path == "/" && Reserved[e.Name]) {
 			continue
 		}
 

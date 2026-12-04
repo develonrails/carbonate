@@ -9,12 +9,14 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/net/webdav"
 
 	"github.com/develonrails/carbonate/internal/caldav"
 	"github.com/develonrails/carbonate/internal/carddav"
+	"github.com/develonrails/carbonate/internal/drive"
 	"github.com/develonrails/carbonate/internal/proton"
 )
 
@@ -100,7 +102,7 @@ func Serve(ctx context.Context, conn *proton.Conn, opts Options) error {
 		calendarsHandler, addressBookHandler = calendars.Handler(), addressBook.Handler()
 	}
 
-	guarded := Authenticated(username, password, Logged(Routes(calendarsHandler, addressBookHandler, opts.Files, activity), activity))
+	guarded := LocalOnly(addr, Authenticated(username, password, Logged(Routes(calendarsHandler, addressBookHandler, opts.Files, activity), activity)))
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -223,12 +225,45 @@ func Equal(a, b string) bool {
 // davCompliance is what the root claims to be. The collections below it
 // answer with their own, narrower classes; this is the union, because all of
 // it is served from this one address — files too, from the root itself.
-const davCompliance = "1, 2, 3, calendar-access, addressbook"
+const davCompliance = "1, 3, calendar-access, addressbook"
+
+// LocalOnly refuses requests that name another host. The bridge listens on
+// loopback, but a web page can still reach it through DNS rebinding — a name
+// of its own that resolves to 127.0.0.1 — and then the browser sends that
+// name as the Host. Every client carbonate is for names the address itself.
+func LocalOnly(addr string, next http.Handler) http.Handler {
+	listenHost, _, _ := net.SplitHostPort(addr)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+
+		host = strings.Trim(host, "[]")
+
+		local := host == "localhost" || host == listenHost
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			local = true
+		}
+
+		if !local {
+			http.Error(w, "this bridge only answers to its own address", http.StatusForbidden)
+
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
 
 // changes reports whether a WebDAV method would change something.
 func changes(method string) bool {
 	switch method {
-	case http.MethodPut, http.MethodDelete, "MKCOL", "MOVE", "COPY", "PROPPATCH":
+	// LOCK and UNLOCK change nothing in Drive, but a lock is kept in memory
+	// for as long as it says; on files that cannot be written there is
+	// nothing for one to protect.
+	case http.MethodPut, http.MethodDelete, "MKCOL", "MOVE", "COPY", "PROPPATCH", "LOCK", "UNLOCK":
 		return true
 	}
 
@@ -243,8 +278,10 @@ func changes(method string) bool {
 // The bare address keeps answering OPTIONS with the full compliance list, and
 // a browser asking for it still gets the pointer to the two collections.
 func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
+	// Without Drive, an empty folder that takes nothing: a MemFS would accept
+	// uploads, keep them in memory, and lose them at the next start.
 	if files == nil {
-		files = webdav.NewMemFS()
+		files = &drive.Switch{}
 	}
 
 	dav := &webdav.Handler{
@@ -272,6 +309,39 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 			http.Error(w, "Proton Drive is read-only in this version of Carbonate", http.StatusForbidden)
 
 			return
+		}
+
+		// Depth: infinity — or no Depth at all, which means the same — would
+		// walk the whole of Drive in one request, and ask Proton for every
+		// folder in it. RFC 4918 lets a server decline, and clients then ask
+		// a level at a time.
+		if r.Method == "PROPFIND" {
+			if depth := r.Header.Get("Depth"); depth == "" || strings.EqualFold(depth, "infinity") {
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`)
+
+				return
+			}
+		}
+
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			// Files come from Drive, and in a shared folder from anyone with
+			// access to it. Served from the same address as the calendars,
+			// an HTML file opened in a browser would run as this origin; a
+			// sandbox and no sniffing keep it a file.
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+
+			// The type Drive knows saves net/http from reading the start of
+			// the file to guess it — a download of a whole block, for a HEAD.
+			if fi, err := files.Stat(r.Context(), r.URL.Path); err == nil && !fi.IsDir() {
+				if typed, ok := fi.(webdav.ContentTyper); ok {
+					if ctype, err := typed.ContentType(r.Context()); err == nil && ctype != "" {
+						w.Header().Set("Content-Type", ctype)
+					}
+				}
+			}
 		}
 
 		dav.ServeHTTP(w, r)
