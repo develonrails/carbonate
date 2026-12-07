@@ -88,7 +88,9 @@ export interface TreeSource {
     iterateFolderChildren(folderUid: string): AsyncIterable<NodeEntity>;
 }
 
-type Listing = { at: number; entries: Promise<Map<string, Entry>> };
+// resolved is the listing once it has arrived; until then a change cannot be
+// written into it, only make it be fetched again.
+type Listing = { at: number; entries: Promise<Map<string, Entry>>; resolved?: Map<string, Entry> };
 
 // Tree resolves paths to nodes. Listings are cached per folder and dropped
 // when Drive reports a change beneath it — Proton's guidelines ask clients to
@@ -135,7 +137,12 @@ export class Tree {
         // One fetch per folder however many ask at once: the promise is
         // shared from the moment the first asks.
         const entries = this.listing(() => this.fetch(folderUid));
-        this.listings.set(folderUid, { at: this.now(), entries });
+        const listing: Listing = { at: this.now(), entries };
+        this.listings.set(folderUid, listing);
+        entries.then(
+            (map) => (listing.resolved = map),
+            () => {},
+        );
         entries.catch(() => {
             if (this.listings.get(folderUid)?.entries === entries) {
                 this.listings.delete(folderUid);
@@ -196,6 +203,31 @@ export class Tree {
         }
 
         this.listings.delete(nodeUid);
+    }
+
+    // added and removed write carbonate's own change into the listing it
+    // makes stale, instead of dropping it: copying a hundred files into a
+    // folder would otherwise fetch that folder from Proton a hundred times,
+    // once for each file looked up after the one before. Drive's event for
+    // the change drops the listing in its own time, once per poll, as for
+    // any change. A listing still on its way is dropped instead.
+    added(folderUid: string, entry: Entry) {
+        const listing = this.listings.get(folderUid);
+        if (listing?.resolved) {
+            listing.resolved.set(entry.name, entry);
+            this.parents.set(entry.uid, folderUid);
+        } else if (listing) {
+            this.listings.delete(folderUid);
+        }
+    }
+
+    removed(folderUid: string, name: string) {
+        const listing = this.listings.get(folderUid);
+        if (listing?.resolved) {
+            listing.resolved.delete(name);
+        } else if (listing) {
+            this.listings.delete(folderUid);
+        }
     }
 
     // refreshAll is for Proton asking for a full refresh.

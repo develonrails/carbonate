@@ -83,6 +83,7 @@ function fakeDrive() {
     const drive = {
         nodes,
         children,
+        listings: 0,
         byName(parent: string, name: string) {
             return children(parent).find((n) => n.name === name);
         },
@@ -90,6 +91,7 @@ function fakeDrive() {
             return entity(root) as never;
         },
         async *iterateFolderChildren(uid: string) {
+            drive.listings++;
             for (const n of children(uid)) {
                 yield entity(n) as never;
             }
@@ -156,7 +158,7 @@ function fakeDrive() {
                 const n = nodes.get(uid)!;
                 const copy = `n${next++}`;
                 nodes.set(copy, { ...n, uid: copy, name, parent, revisions: [...n.revisions] });
-                yield { uid, ok: true };
+                yield { uid, ok: true, newUid: copy };
             }
         },
         async *trashNodes(uids: string[]): AsyncGenerator<NodeResult> {
@@ -335,6 +337,21 @@ test('renames, moves, and both at once', async () => {
     server.close();
 });
 
+test('a move into a folder that has the old name renames first', async () => {
+    const { drive, socket, server } = start();
+
+    await call(socket, 'POST', `/mkdir${q('/A')}`);
+    await call(socket, 'POST', `/mkdir${q('/B')}`);
+    await call(socket, 'PUT', `/write${q('/A/x', '&size=1')}`, Buffer.from('1'));
+    await call(socket, 'PUT', `/write${q('/B/x', '&size=1')}`, Buffer.from('2'));
+
+    assert.equal((await call(socket, 'POST', `/move${q('/A/x', '&to=/B/y')}`)).status, 200);
+    assert.ok(drive.byName(drive.byName('root', 'B')!.uid, 'y'), 'moved as y');
+    assert.ok(drive.byName(drive.byName('root', 'B')!.uid, 'x'), 'the x already there untouched');
+
+    server.close();
+});
+
 test('a move is refused into itself, onto a taken name, and from nowhere', async () => {
     const { socket, server } = start();
 
@@ -397,6 +414,52 @@ test('a copy is made by Proton, under the new name, and not over a taken one', a
 
     assert.equal((await call(socket, 'POST', `/copy${q('/a.txt', '&to=/B/copy.txt')}`)).status, 409);
     assert.equal((await call(socket, 'POST', `/copy${q('/B', '&to=/B/B')}`)).status, 403);
+
+    server.close();
+});
+
+// The way GNOME Files copies a folder in: one file after another, each looked
+// up before and after. Each write goes into the cached listing; the folder is
+// not fetched from Proton again for every file.
+test('a hundred uploads into one folder list it from Proton once, not a hundred times', async () => {
+    const { drive, socket, server } = start();
+
+    await call(socket, 'POST', `/mkdir${q('/Many')}`);
+    const before = drive.listings;
+
+    for (let i = 0; i < 100; i++) {
+        await call(socket, 'GET', `/stat${q(`/Many/f${i}.txt`)}`);
+        await call(socket, 'PUT', `/write${q(`/Many/f${i}.txt`, '&size=1')}`, Buffer.from('x'));
+        const stat = await call(socket, 'GET', `/stat${q(`/Many/f${i}.txt`)}`);
+        assert.equal(stat.status, 200, `f${i} is seen at once`);
+    }
+
+    assert.ok(drive.listings - before <= 2, `the folder was listed ${drive.listings - before} times`);
+
+    const listing = JSON.parse((await call(socket, 'GET', `/list${q('/Many')}`)).body);
+    assert.equal(listing.entries.length, 100);
+
+    server.close();
+});
+
+test('moves, copies and trashes show at once in both listings', async () => {
+    const { socket, server } = start();
+
+    await call(socket, 'POST', `/mkdir${q('/A')}`);
+    await call(socket, 'POST', `/mkdir${q('/B')}`);
+    await call(socket, 'PUT', `/write${q('/A/f', '&size=1')}`, Buffer.from('x'));
+    const names = async (p: string) =>
+        JSON.parse((await call(socket, 'GET', `/list${q(p)}`)).body).entries.map((e: { name: string }) => e.name).sort();
+
+    await call(socket, 'POST', `/move${q('/A/f', '&to=/B/g')}`);
+    assert.deepEqual(await names('/A'), []);
+    assert.deepEqual(await names('/B'), ['g']);
+
+    await call(socket, 'POST', `/copy${q('/B/g', '&to=/A/h')}`);
+    assert.deepEqual(await names('/A'), ['h']);
+
+    await call(socket, 'POST', `/trash${q('/B/g')}`);
+    assert.deepEqual(await names('/B'), []);
 
     server.close();
 });

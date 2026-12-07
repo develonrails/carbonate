@@ -31,7 +31,7 @@ export type Uploader = {
     ): Promise<{ completion(): Promise<{ nodeUid: string; nodeRevisionUid: string }> }>;
 };
 
-export type NodeResult = { uid: string; ok: true } | { uid: string; ok: false; error: Error };
+export type NodeResult = { uid: string; ok: true; newUid?: string } | { uid: string; ok: false; error: Error };
 
 // WriteError carries the status the helper answers with; carbonate turns it
 // into what WebDAV expects: 404 a missing parent, 409 a name already taken,
@@ -106,7 +106,7 @@ export function mediaType(name: string): string {
     return (dot > 0 && TYPES[name.slice(dot + 1).toLowerCase()]) || 'application/octet-stream';
 }
 
-export type WriteDeps = { tree: Tree; content: Content; writes: Writes };
+export type WriteDeps = { tree: Tree; content: Content; writes: Writes; signal?: AbortSignal };
 
 async function folder(deps: WriteDeps, path: string): Promise<Entry> {
     const entry = await deps.tree.resolve(path);
@@ -131,6 +131,21 @@ async function folder(deps: WriteDeps, path: string): Promise<Entry> {
 // for uploads without one. Either way nothing appears in Drive until the
 // last block is in and the revision is committed.
 export async function upload(deps: WriteDeps, path: string, size: number | null, body: IncomingMessage) {
+    // Listened for first: a client that cancels while the folder is being
+    // looked up should cost Proton nothing at all. "close" comes for a body
+    // read to its end as well; only one that never arrived whole is a
+    // client gone away.
+    const controller = new AbortController();
+    const abort = () => {
+        if (!body.complete) {
+            controller.abort();
+        }
+    };
+    body.on('close', abort);
+    if (body.destroyed) {
+        abort();
+    }
+
     const { parent, name } = split(path);
     const into = await folder(deps, parent);
     const existing = (await deps.tree.list(into.uid)).get(name);
@@ -139,14 +154,7 @@ export async function upload(deps: WriteDeps, path: string, size: number | null,
         throw new WriteError(409, 'a folder of that name is in the way');
     }
 
-    // "close" comes for a body read to its end as well; only one that never
-    // arrived whole is a client gone away.
-    const controller = new AbortController();
-    body.on('close', () => {
-        if (!body.complete) {
-            controller.abort();
-        }
-    });
+    controller.signal.throwIfAborted();
 
     const metadata: UploadMetadata = { mediaType: mediaType(name), expectedSize: size, modificationTime: new Date() };
 
@@ -155,25 +163,38 @@ export async function upload(deps: WriteDeps, path: string, size: number | null,
             ? await deps.writes.getFileRevisionUploader(existing.uid, metadata, controller.signal)
             : await deps.writes.getFileUploader(into.uid, name, metadata, controller.signal);
 
+        // A body that stops short makes this stream fail, which fails the
+        // upload before its revision is committed.
         const stream = Readable.toWeb(body) as ReadableStream;
         const result = await (await uploader.uploadFromStream(stream, [])).completion();
 
-        if (!body.complete) {
-            // The body ended before the client finished sending it, and the
-            // SDK had no size to hold it to.
-            throw new WriteError(400, 'the upload was cut short');
+        if (size === null) {
+            // How much arrived is not known here; the listing is fetched
+            // again rather than guessed at.
+            deps.tree.changed(result.nodeUid, into.uid);
+        } else {
+            deps.tree.added(into.uid, {
+                uid: result.nodeUid,
+                name,
+                type: 'file',
+                size,
+                mtime: metadata.modificationTime!.toISOString(),
+                mime: metadata.mediaType,
+                revision: result.nodeRevisionUid,
+            });
         }
 
         return result;
     } catch (error) {
+        // Whether Drive has it is not known for certain: ask again.
+        deps.tree.changed(existing?.uid ?? '', into.uid);
+
         if (sameName(error)) {
             throw new WriteError(409, 'a file of that name appeared meanwhile');
         }
 
         throw error;
     } finally {
-        // The listing it is in, and anything kept of its old contents.
-        deps.tree.changed(existing?.uid ?? '', into.uid);
         if (existing) {
             deps.content.forget(existing.uid);
         }
@@ -185,29 +206,38 @@ export async function mkdir(deps: WriteDeps, path: string) {
     const into = await folder(deps, parent);
 
     try {
-        await deps.writes.createFolder(into.uid, name, new Date());
+        const made = await deps.writes.createFolder(into.uid, name, new Date());
+
+        deps.tree.added(into.uid, { uid: made.uid, name, type: 'folder', size: 0, mtime: new Date().toISOString() });
     } catch (error) {
+        deps.tree.changed('', into.uid);
+
         if (sameName(error)) {
             throw new WriteError(409, 'something of that name is already there');
         }
 
         throw error;
-    } finally {
-        deps.tree.changed('', into.uid);
     }
 }
 
-async function one(results: AsyncIterable<NodeResult>) {
+async function one(results: AsyncIterable<NodeResult>): Promise<NodeResult | undefined> {
+    let last: NodeResult | undefined;
+
     for await (const result of results) {
         if (!result.ok) {
             throw sameName(result.error) ? new WriteError(409, 'something of that name is already there') : result.error;
         }
+
+        last = result;
     }
+
+    return last;
 }
 
-// move renames, moves, or both. Moving first and renaming after means a
-// rename into a folder that already has the old name fails as a conflict,
-// rather than leaving the node half moved under a name it was not given.
+// move renames, moves, or both. Drive has no move-and-rename in one step:
+// it moves, then renames — or, when the old name is taken in the new folder,
+// renames first and moves after. carbonate checks before it gets here that
+// one of the two orders can work.
 export async function move(deps: WriteDeps, from: string, to: string) {
     const node = await deps.tree.resolve(from);
     if (!node || from.split('/').filter(Boolean).length === 0) {
@@ -223,17 +253,7 @@ export async function move(deps: WriteDeps, from: string, to: string) {
         throw new WriteError(403, 'a folder cannot go inside itself');
     }
 
-    try {
-        if (into.uid !== out.uid) {
-            if ((await deps.tree.list(into.uid)).has(source.name) && source.name !== target.name) {
-                // Moving under the old name would collide; Drive has no
-                // move-and-rename in one step.
-                throw new WriteError(409, 'something of the old name is in the way there');
-            }
-
-            await one(deps.writes.moveNodes([node.uid], into.uid));
-        }
-
+    const rename = async () => {
         if (source.name !== target.name) {
             try {
                 await deps.writes.renameNode(node.uid, target.name);
@@ -241,10 +261,29 @@ export async function move(deps: WriteDeps, from: string, to: string) {
                 throw sameName(error) ? new WriteError(409, 'something of that name is already there') : error;
             }
         }
-    } finally {
-        deps.tree.changed(node.uid, into.uid);
-        deps.tree.changed(node.uid, out.uid);
+    };
+
+    try {
+        if (into.uid === out.uid) {
+            await rename();
+        } else if (source.name !== target.name && (await deps.tree.list(into.uid)).has(source.name)) {
+            await rename();
+            await one(deps.writes.moveNodes([node.uid], into.uid, deps.signal));
+        } else {
+            await one(deps.writes.moveNodes([node.uid], into.uid, deps.signal));
+            await rename();
+        }
+    } catch (error) {
+        // Half done, perhaps: both listings are asked for again. A folder's
+        // own listing is keyed by its uid, which a move does not change.
+        deps.tree.changed('', into.uid);
+        deps.tree.changed('', out.uid);
+
+        throw error;
     }
+
+    deps.tree.removed(out.uid, source.name);
+    deps.tree.added(into.uid, { ...node, name: target.name });
 }
 
 // trash moves to Drive's trash, from where it can be restored in Proton's
@@ -259,13 +298,17 @@ export async function trash(deps: WriteDeps, path: string) {
         throw new WriteError(403, 'the top of Drive cannot be trashed');
     }
 
-    const { parent } = split(path);
+    const { parent, name } = split(path);
     const out = await folder(deps, parent);
 
     try {
-        await one(deps.writes.trashNodes([node.uid]));
+        await one(deps.writes.trashNodes([node.uid], deps.signal));
+        deps.tree.removed(out.uid, name);
+    } catch (error) {
+        deps.tree.changed('', out.uid);
+
+        throw error;
     } finally {
-        deps.tree.changed(node.uid, out.uid);
         deps.content.forget(node.uid);
     }
 }
@@ -287,8 +330,19 @@ export async function copy(deps: WriteDeps, from: string, to: string) {
     }
 
     try {
-        await one(deps.writes.copyNodes([{ uid: node.uid, name: target.name }], into.uid));
-    } finally {
+        const result = await one(deps.writes.copyNodes([{ uid: node.uid, name: target.name }], into.uid, deps.signal));
+        const newUid = result && 'newUid' in result ? (result.newUid as string) : undefined;
+
+        if (newUid) {
+            // The copy's revision has a uid of its own, not known here; its
+            // contents are cached under the node until one is.
+            deps.tree.added(into.uid, { ...node, uid: newUid, name: target.name, revision: undefined });
+        } else {
+            deps.tree.changed('', into.uid);
+        }
+    } catch (error) {
         deps.tree.changed('', into.uid);
+
+        throw error;
     }
 }

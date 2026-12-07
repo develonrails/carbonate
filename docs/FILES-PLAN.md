@@ -398,6 +398,34 @@ Decisions, and why:
 - **Media types** come from the extension, for Proton's icons and previews;
   GNOME Files sends none.
 
+Review (7 December), one reviewer on security, one on efficiency, each
+reproducing what they found in scratch tests; all fixed, with a test each:
+
+- **MOVE and COPY trashed before checking.** WebDAV sent what Overwrite: T
+  replaces to the trash before knowing whether the move could happen: a
+  retried MOVE of a file already moved trashed the file it had moved; MOVE of
+  `/`, or onto the folder holding the source, trashed that folder. Both now go
+  through `drive.FS.Transfer`, which checks the source, both names, nesting,
+  the destination's folder and the move-and-rename order first.
+- **A broken chunked body was stored, truncated.** WebDAV ignores the read
+  error and closes the file as if whole. The server now ends the request's
+  context when the body breaks, and the upload aborts.
+- **Uploads over five minutes failed**: Node's default `requestTimeout` on the
+  helper's socket. Off; carbonate ends requests whose client went.
+- **Names that are not UTF-8** reached the helper as U+FFFD, two names as one.
+  Refused.
+- **Every write dropped the folder's listing**, so copying a hundred files into
+  a folder fetched it from Proton a hundred times. Writes now go into the
+  cached listing; Drive's own event drops it once per poll, as for any change.
+- **A cancelled upload still reached Proton**: the abort was listened for only
+  after the folder lookup. Listened for first now.
+- **Changes are limited to four at once**, as listings are; move, copy and
+  trash are aborted when carbonate gives up on them.
+
+Left for later: Drive's single-request upload for small files sits behind a
+Proton rollout flag (`DriveSmallFileUpload`); switching it on blindly could
+meet an endpoint not enabled for the account.
+
 Known limits:
 
 - An app that saves through a temporary file renamed over the original

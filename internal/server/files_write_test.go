@@ -341,3 +341,80 @@ func TestPropertyChangesAndLocksTouchNothing(t *testing.T) {
 		t.Errorf("LOCK on a new name = %d, created=%v", code, d.has("/brand-new.txt"))
 	}
 }
+
+// What Overwrite: T would replace is only trashed once the move or copy is
+// known to be possible. WebDAV's own handling trashed it first.
+func TestNothingIsTrashedForAMoveOrCopyThatCannotHappen(t *testing.T) {
+	cases := []struct{ method, from, to string }{
+		{"MOVE", "/gone.txt", "/notes.txt"},      // a retried move of a file already moved
+		{"MOVE", "/", "/Docs"},                   // the top of Drive
+		{"MOVE", "/Docs/inner.txt", "/Docs"},     // onto the folder it is in
+		{"COPY", "/Docs/inner.txt", "/Docs"},     // the same, copying
+		{"COPY", "/", "/Docs"},                   // the top of Drive
+		{"COPY", "/Docs", "/Docs/inner.txt"},     // into itself
+		{"MOVE", "/notes.txt", "/Missing/x.txt"}, // into no folder
+	}
+
+	for _, c := range cases {
+		d, srv := serveWritable(t)
+		d.put("/Docs/inner.txt", "inside")
+
+		code := send(t, c.method, srv.URL+c.from, "", map[string]string{"Destination": srv.URL + c.to, "Overwrite": "T"})
+
+		if code < 400 {
+			t.Errorf("%s %s → %s = %d, want a refusal", c.method, c.from, c.to, code)
+		}
+
+		if len(d.trashed) != 0 {
+			t.Errorf("%s %s → %s trashed %v", c.method, c.from, c.to, d.trashed)
+		}
+	}
+}
+
+func TestAMoveOfNothingIsNotFound(t *testing.T) {
+	_, srv := serveWritable(t)
+
+	if code := send(t, "MOVE", srv.URL+"/gone.txt", "", map[string]string{"Destination": srv.URL + "/notes.txt"}); code != http.StatusNotFound {
+		t.Errorf("MOVE of nothing = %d, want 404", code)
+	}
+
+	if code := send(t, "MOVE", srv.URL+"/notes.txt", "", map[string]string{"Destination": srv.URL + "/Missing/x.txt"}); code != http.StatusConflict {
+		t.Errorf("MOVE into no folder = %d, want 409", code)
+	}
+}
+
+// Chunks that stop parsing while the connection stays open: WebDAV ignores
+// the error and closes the file. The upload must abort, not store a part.
+func TestABrokenChunkedUploadStoresNothing(t *testing.T) {
+	d, srv := serveWritable(t)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	fmt.Fprintf(conn, "PUT /notes.txt HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nZZZ\r\n", strings.TrimPrefix(srv.URL, "http://"))
+
+	buf := make([]byte, 512)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = conn.Read(buf)
+
+	if got := d.content["/notes.txt"]; got != "hello" {
+		t.Errorf("notes.txt is now %q; a broken upload replaced it", got)
+	}
+}
+
+// Bytes that are not UTF-8 would reach the helper as U+FFFD, two names as
+// one.
+func TestNamesThatAreNotUTF8AreRefused(t *testing.T) {
+	d, srv := serveWritable(t)
+
+	if code := send(t, http.MethodPut, srv.URL+"/%FF.txt", "x", nil); code < 400 {
+		t.Errorf("PUT of a name that is not UTF-8 = %d", code)
+	}
+
+	if len(d.entries) != 3 {
+		t.Errorf("something was stored: %v", d.entries)
+	}
+}

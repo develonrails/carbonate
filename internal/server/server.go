@@ -377,6 +377,18 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 			r = r.WithContext(drive.WithSize(r.Context(), r.ContentLength))
 		}
 
+		// A body that breaks off — chunks that do not parse, say — ends
+		// WebDAV's copy with an error it then ignores, and closes the file
+		// as if the upload were whole. Ending the request's context instead
+		// is what makes the upload abort.
+		if r.Method == http.MethodPut {
+			ctx, cancel := context.WithCancelCause(r.Context())
+			defer cancel(nil)
+
+			r = r.WithContext(ctx)
+			r.Body = &brokenBody{ReadCloser: r.Body, cancel: cancel}
+		}
+
 		// Depth: infinity — or no Depth at all, which means the same — would
 		// walk the whole of Drive in one request, and ask Proton for every
 		// folder in it. RFC 4918 lets a server decline, and clients then ask
@@ -408,8 +420,8 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 			return
 		}
 
-		if c, ok := files.(copier); ok && r.Method == "COPY" {
-			copyWithin(w, r, files, c)
+		if t, ok := files.(transferer); ok && (r.Method == "COPY" || r.Method == "MOVE") {
+			transfer(w, r, t)
 
 			return
 		}
@@ -430,73 +442,63 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 	})
 }
 
-// copier copies within the file system, without the contents passing
-// through: Drive does it on Proton's side.
-type copier interface {
-	Copy(ctx context.Context, from, to string) error
+// brokenBody ends the request's context when reading the body fails for any
+// reason but its end.
+type brokenBody struct {
+	io.ReadCloser
+	cancel context.CancelCauseFunc
 }
 
-// copyWithin answers COPY as RFC 4918 asks — Destination on this host,
-// Overwrite honoured, 201 for something new and 204 for something replaced —
-// with Proton doing the copying. WebDAV's own COPY reads every file and
-// writes it again; for a folder in Drive that is all of it downloaded and
-// uploaded, to make what Proton can make in one request.
-func copyWithin(w http.ResponseWriter, r *http.Request, files webdav.FileSystem, c copier) {
+func (b *brokenBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.cancel(err)
+	}
+
+	return n, err
+}
+
+// transferer moves and copies within the file system, checking first and
+// trashing what is replaced only once the rest is known to be possible.
+type transferer interface {
+	Transfer(ctx context.Context, move bool, from, to string, overwrite bool) (replaced bool, err error)
+}
+
+// transfer answers MOVE and COPY as RFC 4918 asks — Destination on this host,
+// Overwrite honoured and T when absent, 201 for something new and 204 for
+// something replaced — with Drive doing the work. WebDAV's own would trash
+// what Overwrite replaces before checking anything else, and copy by reading
+// every file and writing it again.
+func transfer(w http.ResponseWriter, r *http.Request, t transferer) {
 	dest, err := url.Parse(r.Header.Get("Destination"))
 	if err != nil || dest.Path == "" {
-		http.Error(w, "a COPY needs a Destination", http.StatusBadRequest)
+		http.Error(w, "a "+r.Method+" needs a Destination", http.StatusBadRequest)
 
 		return
 	}
 
 	if dest.Host != "" && dest.Host != r.Host {
-		http.Error(w, "copying to another server is not done here", http.StatusBadGateway)
+		http.Error(w, "moving or copying to another server is not done here", http.StatusBadGateway)
 
 		return
 	}
 
-	from, to := path.Clean("/"+r.URL.Path), path.Clean("/"+dest.Path)
-	if from == to {
-		http.Error(w, "source and destination are the same", http.StatusForbidden)
+	overwrite := !strings.EqualFold(r.Header.Get("Overwrite"), "F")
 
-		return
-	}
-
-	ctx := r.Context()
-
-	if _, err := files.Stat(ctx, from); err != nil {
-		http.Error(w, "nothing to copy there", http.StatusNotFound)
-
-		return
-	}
-
-	status := http.StatusCreated
-
-	if _, err := files.Stat(ctx, to); err == nil {
-		if strings.EqualFold(r.Header.Get("Overwrite"), "F") {
-			http.Error(w, "something is already there", http.StatusPreconditionFailed)
-
-			return
-		}
-
-		// What it replaces goes to Drive's trash, from where it can be
-		// restored.
-		if err := files.RemoveAll(ctx, to); err != nil {
-			http.Error(w, err.Error(), davStatus(err))
-
-			return
-		}
-
-		status = http.StatusNoContent
-	}
-
-	if err := c.Copy(ctx, from, to); err != nil {
+	replaced, err := t.Transfer(r.Context(), r.Method == "MOVE", r.URL.Path, dest.Path, overwrite)
+	if err != nil {
 		http.Error(w, err.Error(), davStatus(err))
 
 		return
 	}
 
-	w.WriteHeader(status)
+	if replaced {
+		w.WriteHeader(http.StatusNoContent)
+
+		return
+	}
+
+	w.WriteHeader(http.StatusCreated)
 }
 
 // davStatus is the status RFC 4918 gives a failed change: no parent is a
@@ -504,7 +506,9 @@ func copyWithin(w http.ResponseWriter, r *http.Request, files webdav.FileSystem,
 // Proton failed, a bad gateway.
 func davStatus(err error) int {
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, drive.ErrNoSource):
+		return http.StatusNotFound
+	case errors.Is(err, drive.ErrNoParent), errors.Is(err, os.ErrNotExist):
 		return http.StatusConflict
 	case errors.Is(err, os.ErrExist):
 		return http.StatusPreconditionFailed

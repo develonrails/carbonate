@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/webdav"
 )
@@ -126,7 +127,7 @@ func reserved(name string) bool {
 }
 
 func (f *FS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
-	if reserved(name) {
+	if reserved(name) || !utf8.ValidString(name) {
 		return nil, os.ErrNotExist
 	}
 
@@ -173,7 +174,9 @@ func (f *FS) changeable(name string) (string, Writer, error) {
 	w := f.writer()
 	p := clean(name)
 
-	if w == nil || p == "/" || reserved(p) || !validName(path.Base(p)) {
+	// Names are sent on to the helper as text: bytes that are not UTF-8
+	// would arrive as U+FFFD, and two different names as the same one.
+	if w == nil || p == "/" || reserved(p) || !validName(path.Base(p)) || !utf8.ValidString(p) {
 		return "", nil, errReadOnly
 	}
 
@@ -248,22 +251,76 @@ func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
 	return w.Move(ctx, from, to)
 }
 
-// Copy has Proton copy within Drive. The server calls it for COPY instead of
-// WebDAV's own, which would download every file and upload it again.
-func (f *FS) Copy(ctx context.Context, oldName, newName string) error {
+// ErrNoSource and ErrNoParent tell a MOVE or COPY of nothing (404) from one
+// into a folder that is not there (409).
+var (
+	ErrNoSource = errors.New("nothing to move or copy there")
+	ErrNoParent = errors.New("the destination's folder is not there")
+)
+
+// Transfer moves or copies from one path to another, as MOVE and COPY ask.
+// It is the server's, not WebDAV's: WebDAV sends what Overwrite: T replaces
+// to the trash before it knows whether the move can happen at all — a
+// retried MOVE of a file already moved would trash the file it moved.
+//
+// Here everything that can be known is checked first: the source is there,
+// neither path is the top of Drive or inside the other, the destination's
+// folder is there, and Drive will take the names. Only then does what is
+// replaced go to the trash. replaced reports that something was.
+func (f *FS) Transfer(ctx context.Context, move bool, oldName, newName string, overwrite bool) (replaced bool, err error) {
 	from, w, err := f.changeable(oldName)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	to, _, err := f.changeable(newName)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	defer f.forget(to)
+	if from == to || strings.HasPrefix(to+"/", from+"/") || strings.HasPrefix(from+"/", to+"/") {
+		return false, errReadOnly
+	}
 
-	return w.Copy(ctx, from, to)
+	if _, err := f.stat(ctx, from); err != nil {
+		return false, ErrNoSource
+	}
+
+	if parent, err := f.stat(ctx, path.Dir(to)); err != nil || !parent.IsDir() {
+		return false, ErrNoParent
+	}
+
+	// Drive has no move-and-rename in one step: with the old name taken in
+	// the new folder, the helper renames first, which needs the new name
+	// free in the old one. Refused now rather than after a trash.
+	if move && path.Dir(from) != path.Dir(to) && path.Base(from) != path.Base(to) {
+		_, inNew := f.stat(ctx, path.Join(path.Dir(to), path.Base(from)))
+		_, inOld := f.stat(ctx, path.Join(path.Dir(from), path.Base(to)))
+
+		if inNew == nil && inOld == nil {
+			return false, os.ErrExist
+		}
+	}
+
+	defer f.forget(from, to)
+
+	if _, err := f.stat(ctx, to); err == nil {
+		if !overwrite {
+			return false, os.ErrExist
+		}
+
+		if err := w.Trash(ctx, to); err != nil {
+			return false, err
+		}
+
+		replaced = true
+	}
+
+	if move {
+		return replaced, w.Move(ctx, from, to)
+	}
+
+	return replaced, w.Copy(ctx, from, to)
 }
 
 type sizeKey struct{}
@@ -572,16 +629,16 @@ func (s *Switch) ReadOnly() bool {
 	return ok && ro.ReadOnly()
 }
 
-// Copy copies within what is served now, if it can.
-func (s *Switch) Copy(ctx context.Context, oldName, newName string) error {
-	c, ok := s.current().(interface {
-		Copy(context.Context, string, string) error
+// Transfer moves or copies within what is served now, if it can.
+func (s *Switch) Transfer(ctx context.Context, move bool, oldName, newName string, overwrite bool) (bool, error) {
+	t, ok := s.current().(interface {
+		Transfer(context.Context, bool, string, string, bool) (bool, error)
 	})
 	if !ok {
-		return errReadOnly
+		return false, errReadOnly
 	}
 
-	return c.Copy(ctx, oldName, newName)
+	return t.Transfer(ctx, move, oldName, newName, overwrite)
 }
 
 func (s *Switch) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
