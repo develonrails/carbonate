@@ -184,7 +184,10 @@ func newUI(app *adw.Application, background bool) *ui {
 
 	u.window = adw.NewApplicationWindow(&app.Application)
 	u.window.SetTitle("Carbonate")
-	u.window.SetDefaultSize(600, 760)
+	// Tall enough for the whole main page — calendar, bridge and Drive all
+	// connected — without scrolling; measured, not guessed. A smaller screen
+	// shrinks it, and the page scrolls.
+	u.window.SetDefaultSize(600, 880)
 
 	// The icon is found by name, from the theme, under the application ID.
 	// Wayland matches it to the .desktop file; X11 needs to be told.
