@@ -25,6 +25,11 @@
       your Proton calendar behaves like any other. Events you create or edit
       travel back to Proton, encrypted again before they leave.
     </p>
+    <p>
+      Proton Drive shows up in the sidebar of GNOME Files, read-only for now.
+      You sign in on Proton's own website; Carbonate never sees your Proton
+      password.
+    </p>
     <p>Carbonate is not affiliated with Proton AG.</p>
     <p>What it does:</p>
     <ul>
@@ -32,9 +37,21 @@
       <li>Contacts over CardDAV, decrypted locally</li>
       <li>Recurring events, exceptions to a series, and reminders</li>
       <li>Guests are invited by mail, the way Proton does it</li>
+      <li>Proton Drive in GNOME Files: browse, open and copy</li>
       <li>Nothing leaves your machine unencrypted, and nothing is sent anywhere but Proton</li>
     </ul>
   </description>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Connect calendar and contacts, and Drive</caption>
+      <image>https://raw.githubusercontent.com/develonrails/carbonate/main/docs/screenshots/main-light.png</image>
+    </screenshot>
+    <screenshot environment="gnome:dark">
+      <caption>Connect calendar and contacts, and Drive</caption>
+      <image>https://raw.githubusercontent.com/develonrails/carbonate/main/docs/screenshots/main-dark.png</image>
+    </screenshot>
+  </screenshots>
 
   <launchable type="desktop-id">io.github.develonrails.Carbonate.desktop</launchable>
 

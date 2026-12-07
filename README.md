@@ -1,8 +1,20 @@
-# carbonate
+<p align="center">
+  <img src="build/flatpak/io.github.develonrails.Carbonate.svg" width="128" alt="">
+</p>
 
-A third-party CalDAV and CardDAV bridge for Proton Calendar and Proton Contacts,
-so standards-compliant clients — Thunderbird, Evolution, Calendar.app, DAVx5 —
-can talk to Proton.
+<h1 align="center">Carbonate</h1>
+
+<p align="center">Your Proton calendars, contacts and files, in the apps you already use.</p>
+
+Carbonate is a third-party bridge for Proton. It serves Proton Calendar and
+Proton Contacts as CalDAV and CardDAV, so standards-compliant clients —
+GNOME Calendar, Thunderbird, Evolution, Calendar.app, DAVx5 — can talk to
+Proton, and puts Proton Drive in the sidebar of GNOME Files. Everything is
+decrypted on your own machine; you sign in on Proton's own website.
+
+<p align="center">
+  <img src="docs/screenshots/main-light-dark.png" alt="Carbonate's window, the left half in the light style and the right half in the dark style: Calendar &amp; Contacts and Drive, each with a Connect button">
+</p>
 
 > [!WARNING]
 > **carbonate is a work in progress, and not yet released.** There is no
@@ -14,7 +26,8 @@ can talk to Proton.
 
 > **Status: calendars and contacts both work**, in both directions, verified
 > against a live Proton account — attendees, reminders, recurring events and
-> invitations included. See [Status](#status) for what is still missing.
+> invitations included. **Drive works read-only** in GNOME Files. See
+> [Status](#status) for what is still missing.
 
 ## Documentation
 
@@ -129,9 +142,9 @@ connected, Proton Drive appears in the sidebar of GNOME Files as **Proton
 Drive**, and opens without asking for a password. It is **read-only** for now:
 browse, open and copy, but not change. **Serve to Files** stops and starts
 serving Drive, the way the bridge's own switch does for calendar and contacts;
-**Drive settings** turns the sidebar entry off and on. Under the hood carbonate runs Proton's own Drive SDK, which
-takes care of Drive's end-to-end encryption; see
-[docs/FILES-PLAN.md](docs/FILES-PLAN.md).
+**Drive settings** turns the sidebar entry off and on. Under the hood carbonate
+runs Proton's own Drive SDK, which takes care of Drive's end-to-end encryption;
+see [docs/FILES-PLAN.md](docs/FILES-PLAN.md).
 
 The same thing from a terminal, which signs in through the browser too — it
 prints the address, so it can be opened on another computer as well:
@@ -207,6 +220,7 @@ Done:
 - [x] Calendars: create, rename and recolour from a client
 - [x] Contacts: decrypt, split, create, update, delete
 - [x] Serve both over CalDAV and CardDAV, with `getctag` and `sync-collection`
+- [x] Proton Drive in GNOME Files, read-only, through Proton's own Drive SDK
 
 Not done, and worth knowing before relying on carbonate:
 
@@ -214,6 +228,8 @@ Not done, and worth knowing before relying on carbonate:
   `main` rather than a version anyone has decided is ready.
 - Cold start on a large account is slow: the first fetch decrypts everything.
 - One Proton account per session file.
+- Drive is read-only: nothing can be uploaded, renamed or deleted from Files
+  yet.
 - A calendar cannot be deleted from a client. Proton refuses that to the
   bridge's session (403, code 9101: insufficient scope). Delete it in the web
   app.
