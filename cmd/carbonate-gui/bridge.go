@@ -162,25 +162,9 @@ func (b *bridge) connectService(ctx context.Context, service proton.Service, onU
 		return false, err
 	}
 
-	b.mu.Lock()
-	password := b.password
-	b.mu.Unlock()
-
-	// Nothing open: the window started with nothing connected, so the
-	// keyring was never asked. A password it still holds from before is the
-	// one the apps have.
-	if password == "" {
-		if remembered, found, err := session.Recall(b.path); err == nil && found {
-			password = remembered
-		}
-	}
-
-	if password == "" {
-		if password, err = session.NewBridgePassword(); err != nil {
-			return false, err
-		}
-
-		fresh = true
+	password, fresh, err := b.passwordForConnect()
+	if err != nil {
+		return false, err
 	}
 
 	path := b.pathFor(service)
@@ -215,6 +199,28 @@ func (b *bridge) connectService(ctx context.Context, service proton.Service, onU
 	}
 
 	return fresh, b.connect(ctx)
+}
+
+// passwordForConnect is the bridge password a new connection is stored
+// under: the one in use, else the one the keyring still holds — the window
+// started with nothing connected, so the keyring was never asked — else a
+// new one, reported as fresh.
+func (b *bridge) passwordForConnect() (password string, fresh bool, err error) {
+	b.mu.Lock()
+	password = b.password
+	b.mu.Unlock()
+
+	if password != "" {
+		return password, false, nil
+	}
+
+	if remembered, found, err := session.Recall(b.path); err == nil && found && remembered != "" {
+		return remembered, false, nil
+	}
+
+	password, err = session.NewBridgePassword()
+
+	return password, err == nil, err
 }
 
 // pathFor is where a service's session is kept.
