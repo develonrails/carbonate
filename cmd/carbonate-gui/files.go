@@ -123,11 +123,77 @@ func parseBookmark(uri string) (user, addr string, ok bool) {
 	return parsed.User.Username(), parsed.Host, true
 }
 
-// driveGroup is the main page's way to Drive's own settings, there while
-// Drive is connected.
+// driveGroup is Drive on the main page, there while Drive is connected: a
+// switch to serve it to Files, like the bridge's, and the way to its own
+// settings.
 func (u *ui) driveGroup() *adw.PreferencesGroup {
 	group := adw.NewPreferencesGroup()
 	group.SetTitle("Drive")
+
+	serve := adw.NewSwitchRow()
+	serve.SetTitle("Serve to Files")
+	serve.SetSubtitle("Stopped")
+	group.Add(serve)
+
+	// The switch says what is true, as the bridge's does: on while Drive is
+	// served or about to be, off once it stops — for whatever reason; the
+	// Drive row above says which. syncing keeps those moves from being taken
+	// as clicks.
+	syncing := false
+	setServe := func(on bool, status string) {
+		syncing = true
+		serve.SetActive(on)
+		syncing = false
+		serve.SetSubtitle(status)
+	}
+
+	u.renderFiles = func() {
+		switch state := u.bridge.filesState(); {
+		case state.serving:
+			setServe(true, "Running on "+u.prefs.listenOn())
+		case state.starting || state.due:
+			setServe(true, "Starting…")
+		default:
+			setServe(false, "Stopped")
+		}
+	}
+	u.renderFiles()
+
+	serve.ConnectAfter("notify::active", func() {
+		if syncing {
+			return
+		}
+
+		on := serve.Active()
+		u.prefs.FilesOff = !on
+		_ = u.prefs.save()
+
+		serve.SetSensitive(false)
+		if on {
+			serve.SetSubtitle("Starting…")
+		} else {
+			serve.SetSubtitle("Stopping…")
+		}
+
+		go func() {
+			u.bridge.serveFiles(on)
+
+			glib.IdleAdd(func() {
+				serve.SetSensitive(true)
+
+				// Files are served through the bridge: asking for them
+				// with the bridge off starts it.
+				if on && !u.bridge.running() && u.startBridge != nil {
+					u.startBridge()
+					serve.SetSubtitle("Starting…")
+
+					return
+				}
+
+				u.renderFiles()
+			})
+		}()
+	})
 
 	row := adw.NewActionRow()
 	row.SetTitle("Drive settings")

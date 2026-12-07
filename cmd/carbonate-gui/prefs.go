@@ -32,6 +32,10 @@ type prefs struct {
 	// be taken out again — or replaced when the address or account changes.
 	ShowInFiles   bool   `json:"showInFiles,omitempty"`
 	FilesBookmark string `json:"filesBookmark,omitempty"`
+
+	// FilesOff keeps Drive from being served while the bridge runs. Off
+	// rather than on, so that Drive is served unless someone said not to.
+	FilesOff bool `json:"filesOff,omitempty"`
 }
 
 // defaultAddress is where clients are told to look, and so where a bridge

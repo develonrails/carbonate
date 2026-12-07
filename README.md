@@ -127,8 +127,9 @@ background app settings.
 **Drive** has its own Connect button, and works on free accounts too. Once
 connected, Proton Drive appears in the sidebar of GNOME Files as **Proton
 Drive**, and opens without asking for a password. It is **read-only** for now:
-browse, open and copy, but not change. **Drive settings** turns the sidebar
-entry off and on. Under the hood carbonate runs Proton's own Drive SDK, which
+browse, open and copy, but not change. **Serve to Files** stops and starts
+serving Drive, the way the bridge's own switch does for calendar and contacts;
+**Drive settings** turns the sidebar entry off and on. Under the hood carbonate runs Proton's own Drive SDK, which
 takes care of Drive's end-to-end encryption; see
 [docs/FILES-PLAN.md](docs/FILES-PLAN.md).
 

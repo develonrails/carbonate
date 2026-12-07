@@ -62,6 +62,19 @@ type bridge struct {
 	// onDriveProblem tells the window that Drive stopped working, in words
 	// for its row.
 	onDriveProblem func(string)
+
+	// filesOff keeps Drive from being served while the bridge runs, for
+	// someone who wants the calendars served but not their files.
+	filesOff bool
+
+	// driveFailed is set when Drive stopped working, until the next start;
+	// the switch shows it off rather than waiting for a start that is not
+	// coming.
+	driveFailed bool
+
+	// onDriveChange tells the window the helper started, stopped or began
+	// starting, so that its switch can say so.
+	onDriveChange func()
 }
 
 func newBridge() *bridge {
@@ -477,13 +490,14 @@ func (b *bridge) startDrive() {
 	b.mu.Lock()
 	sess, serving, activity := b.driveSess, b.cancel != nil, b.activity
 
-	if sess == nil || !serving || b.helper != nil || b.driveStarting {
+	if sess == nil || !serving || b.filesOff || b.helper != nil || b.driveStarting {
 		b.mu.Unlock()
 
 		return
 	}
 
 	b.driveStarting = true
+	b.driveFailed = false
 	b.driveRun++
 	run := b.driveRun
 
@@ -493,6 +507,8 @@ func (b *bridge) startDrive() {
 	started := make(chan struct{})
 	b.driveStarted = started
 	b.mu.Unlock()
+
+	b.driveChanged()
 
 	defer close(started)
 
@@ -504,6 +520,8 @@ func (b *bridge) startDrive() {
 		}
 		b.mu.Unlock()
 		cancel()
+
+		b.driveChanged()
 	}()
 
 	node, script, err := drive.Locate()
@@ -582,10 +600,14 @@ func (b *bridge) startDrive() {
 		quiet := signedOut
 		b.mu.Unlock()
 
+		if unexpected {
+			b.driveChanged()
+		}
+
 		// Signed out by Proton, the helper leaves on purpose, and its row
 		// already says why.
 		if unexpected && !quiet {
-			b.driveProblem("Drive stopped unexpectedly. Turn the bridge off and on to try again.")
+			b.driveProblem("Drive stopped unexpectedly. Turn Serve to Files off and on to try again.")
 		}
 	}()
 }
@@ -617,6 +639,71 @@ func (b *bridge) stopDrive() {
 	if h != nil {
 		h.Close()
 	}
+
+	b.driveChanged()
+}
+
+// serveFiles says whether Drive is served while the bridge runs, and starts
+// or stops the helper to match. It can take as long as stopDrive does, so it
+// is not called on GTK's thread.
+func (b *bridge) serveFiles(on bool) {
+	b.mu.Lock()
+	b.filesOff = !on
+	activity, wasServing := b.activity, b.helper != nil
+	b.mu.Unlock()
+
+	if on {
+		b.startDrive()
+
+		return
+	}
+
+	b.stopDrive()
+
+	if wasServing && activity != nil {
+		fmt.Fprintln(activity, "Drive: no longer serving your files")
+	}
+}
+
+// filesState is what the Drive switch shows.
+type filesState struct {
+	// serving: the helper is up. starting: it is on its way.
+	serving, starting bool
+
+	// due: nothing runs yet, but a start is coming — the bridge is up, Drive
+	// is connected and wanted, and nothing has failed.
+	due bool
+}
+
+func (b *bridge) filesState() filesState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return filesState{
+		serving:  b.helper != nil,
+		starting: b.driveStarting,
+		due:      b.helper == nil && !b.driveStarting && b.cancel != nil && b.driveSess != nil && !b.filesOff && !b.driveFailed,
+	}
+}
+
+// setOnDriveChange says who hears that the helper started or stopped. Called
+// from GTK's thread, like setOnDriveProblem.
+func (b *bridge) setOnDriveChange(f func()) {
+	b.mu.Lock()
+	b.onDriveChange = f
+	b.mu.Unlock()
+}
+
+// driveChanged is called without the lock held, from whichever goroutine
+// started or stopped the helper.
+func (b *bridge) driveChanged() {
+	b.mu.Lock()
+	notify := b.onDriveChange
+	b.mu.Unlock()
+
+	if notify != nil {
+		notify()
+	}
 }
 
 // setOnDriveProblem says where Drive's troubles should be shown. Called from
@@ -634,6 +721,7 @@ func (b *bridge) setOnDriveProblem(f func(string)) {
 func (b *bridge) driveProblem(message string) {
 	b.mu.Lock()
 	activity, notify := b.activity, b.onDriveProblem
+	b.driveFailed = true
 	b.mu.Unlock()
 
 	if activity != nil {

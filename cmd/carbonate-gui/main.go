@@ -166,8 +166,11 @@ type ui struct {
 	bridgeGroups []*adw.PreferencesGroup
 	startBridge  func()
 
-	// driveSettings leads to Drive's own page, shown while Drive is connected.
+	// driveSettings is the main page's Drive group — its switch, and the way
+	// to its own page — shown while Drive is connected. renderFiles brings
+	// the switch up to date.
 	driveSettings *adw.PreferencesGroup
+	renderFiles   func()
 
 	bridgePassword *adw.ActionRow
 	usernameRow    *adw.ActionRow
@@ -188,6 +191,17 @@ func newUI(app *adw.Application, background bool) *ui {
 	u.window.SetIconName(appID)
 
 	u.installActions()
+
+	// Nothing runs yet, so this is set before anything can read it.
+	u.bridge.filesOff = u.prefs.FilesOff
+
+	u.bridge.setOnDriveChange(func() {
+		glib.IdleAdd(func() {
+			if u.renderFiles != nil {
+				u.renderFiles()
+			}
+		})
+	})
 
 	// Drive can stop on its own — Proton ending the session, the helper
 	// failing — and its row is where that has to show.
@@ -713,6 +727,9 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 
 			glib.IdleAdd(func() {
 				power.SetSensitive(true)
+
+				// Drive's switch may be waiting on this start.
+				u.renderFiles()
 
 				if err != nil {
 					setPower(false, "Could not start")
