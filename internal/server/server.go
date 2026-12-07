@@ -2,17 +2,25 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"path"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"golang.org/x/net/webdav"
 
 	"github.com/develonrails/carbonate/internal/caldav"
 	"github.com/develonrails/carbonate/internal/carddav"
+	"github.com/develonrails/carbonate/internal/drive"
 	"github.com/develonrails/carbonate/internal/proton"
 )
 
@@ -50,6 +58,10 @@ type Options struct {
 	// Paths is the file that keeps the addresses of calendars created
 	// through carbonate. Empty keeps them only while the process lives.
 	Paths string
+
+	// Files is served as WebDAV from the root of the address — Proton Drive,
+	// when it is connected. Nil serves an empty folder.
+	Files webdav.FileSystem
 }
 
 // PathsFile returns where the addresses of calendars created through
@@ -73,20 +85,28 @@ func Serve(ctx context.Context, conn *proton.Conn, opts Options) error {
 	// Every line the bridge logs goes through here, so every line is stamped.
 	activity := Stamped(opts.Activity)
 
-	calendars := caldav.New(caldav.Logging(caldav.NewStore(conn, activity), activity), activity)
+	// Without a calendar session — an account that only connected Drive —
+	// the calendar paths answer 404, and files are all there is.
+	var calendarsHandler, addressBookHandler http.Handler
 
-	if opts.Paths != "" {
-		// Not worth refusing to start over: every calendar is still served,
-		// and only the ones created through carbonate would move.
-		if err := calendars.RememberPaths(opts.Paths); err != nil {
-			fmt.Fprintf(out, "carbonate: %v\n", err)
+	if conn != nil {
+		calendars := caldav.New(caldav.Logging(caldav.NewStore(conn, activity), activity), activity)
+
+		if opts.Paths != "" {
+			// Not worth refusing to start over: every calendar is still
+			// served, and only the ones created through carbonate would move.
+			if err := calendars.RememberPaths(opts.Paths); err != nil {
+				fmt.Fprintf(out, "carbonate: %v\n", err)
+			}
 		}
+		addressBook := carddav.New(carddav.NewStore(conn, activity))
+
+		go calendars.Watch(ctx, opts.Watch, activity)
+
+		calendarsHandler, addressBookHandler = calendars.Handler(), addressBook.Handler()
 	}
-	addressBook := carddav.New(carddav.NewStore(conn, activity))
 
-	go calendars.Watch(ctx, opts.Watch, activity)
-
-	guarded := Authenticated(username, password, Logged(Routes(calendars.Handler(), addressBook.Handler()), activity))
+	guarded := LocalOnly(addr, Authenticated(username, password, Logged(Routes(calendarsHandler, addressBookHandler, opts.Files, activity), activity)))
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -133,9 +153,19 @@ has no dialog of its own — see docs/SETUP.md.
 	}
 }
 
-// Routes is what the bridge serves behind its password: both protocols, and
-// the ways a client given less than their full address finds them.
-func Routes(calendars, addressBook http.Handler) http.Handler {
+// Routes is what the bridge serves behind its password: both protocols, the
+// ways a client given less than their full address finds them, and files
+// from the root. A nil calendar or address book handler — only Drive
+// connected — leaves its paths answering 404; nil files is an empty folder.
+func Routes(calendars, addressBook http.Handler, files webdav.FileSystem, activity io.Writer) http.Handler {
+	if calendars == nil {
+		calendars = http.NotFoundHandler()
+	}
+
+	if addressBook == nil {
+		addressBook = http.NotFoundHandler()
+	}
+
 	mux := http.NewServeMux()
 	mux.Handle("/caldav/", calendars)
 	mux.Handle("/carddav/", addressBook)
@@ -143,7 +173,7 @@ func Routes(calendars, addressBook http.Handler) http.Handler {
 	// Clients given only a hostname find their way from here.
 	mux.Handle("/.well-known/caldav", calendars)
 	mux.Handle("/.well-known/carddav", addressBook)
-	mux.HandleFunc("/", Index)
+	mux.Handle("/", Root(files, activity))
 
 	return mux
 }
@@ -175,11 +205,19 @@ func announce(activity io.Writer, addr string, watch time.Duration) {
 // The listener is on loopback and unencrypted, so this is not protecting the
 // wire — it stops other local processes, and anything a browser can be tricked
 // into sending, from reaching your calendar.
+//
+// Two accounts are accepted: the bridge's own, for everything, and FilesUser
+// with FilesPassword, for files only.
 func Authenticated(username, password string, next http.Handler) http.Handler {
+	filesPassword := FilesPassword(password)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
 
-		if !ok || !Equal(user, username) || !Equal(pass, password) {
+		bridge := ok && Equal(user, username) && Equal(pass, password)
+		files := ok && Equal(user, FilesUser) && Equal(pass, filesPassword) && !calendarPath(path.Clean("/"+r.URL.Path))
+
+		if !bridge && !files {
 			w.Header().Set("WWW-Authenticate", `Basic realm="carbonate", charset="UTF-8"`)
 			http.Error(w, "unauthorised", http.StatusUnauthorized)
 
@@ -190,6 +228,32 @@ func Authenticated(username, password string, next http.Handler) http.Handler {
 	})
 }
 
+// FilesUser is who GNOME Files signs in as, through the Proton Drive
+// bookmark. Its password is FilesPassword, and it reaches files only.
+const FilesUser = "proton-drive"
+
+// FilesPassword is the password for FilesUser, derived from the bridge
+// password so that there is nothing more to store.
+//
+// The bookmark has GNOME Files find its password in the keyring, where GVfs
+// hands it to anything that asks GVfs to mount the address. The bridge
+// password itself would open the calendars and the address book too, and
+// decrypt the stored Proton sessions. This one opens Drive's files and
+// nothing else, and the bridge password cannot be worked back out of it.
+func FilesPassword(bridgePassword string) string {
+	mac := hmac.New(sha256.New, []byte(bridgePassword))
+	mac.Write([]byte("carbonate: Proton Drive in GNOME Files"))
+
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// calendarPath is what the files-only password does not open.
+func calendarPath(p string) bool {
+	return p == "/caldav" || p == "/carddav" ||
+		strings.HasPrefix(p, "/caldav/") || strings.HasPrefix(p, "/carddav/") ||
+		strings.HasPrefix(p, "/.well-known/")
+}
+
 // equal compares in constant time, so a wrong password cannot be found one
 // character at a time.
 func Equal(a, b string) bool {
@@ -197,9 +261,140 @@ func Equal(a, b string) bool {
 }
 
 // davCompliance is what the root claims to be. The collections below it
-// answer with their own, narrower classes; this is the union, because both
-// protocols are served from this one address.
+// answer with their own, narrower classes; this is the union, because all of
+// it is served from this one address — files too, from the root itself.
 const davCompliance = "1, 3, calendar-access, addressbook"
+
+// LocalOnly refuses requests that name another host. The bridge listens on
+// loopback, but a web page can still reach it through DNS rebinding — a name
+// of its own that resolves to 127.0.0.1 — and then the browser sends that
+// name as the Host. Every client carbonate is for names the address itself.
+func LocalOnly(addr string, next http.Handler) http.Handler {
+	listenHost, _, _ := net.SplitHostPort(addr)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+
+		host = strings.Trim(host, "[]")
+
+		local := host == "localhost" || host == listenHost
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			local = true
+		}
+
+		if !local {
+			http.Error(w, "this bridge only answers to its own address", http.StatusForbidden)
+
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// changes reports whether a WebDAV method would change something.
+func changes(method string) bool {
+	switch method {
+	// LOCK and UNLOCK change nothing in Drive, but a lock is kept in memory
+	// for as long as it says; on files that cannot be written there is
+	// nothing for one to protect.
+	case http.MethodPut, http.MethodDelete, "MKCOL", "MOVE", "COPY", "PROPPATCH", "LOCK", "UNLOCK":
+		return true
+	}
+
+	return false
+}
+
+// Root serves files from the root of the address, so that GNOME Online
+// Accounts, given only the server's address and Files switched on, mounts
+// Proton Drive with nothing more to fill in. The CalDAV and CardDAV paths are
+// matched first by the mux; only what they do not claim reaches here.
+//
+// The bare address keeps answering OPTIONS with the full compliance list, and
+// a browser asking for it still gets the pointer to the two collections.
+func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
+	// Without Drive, an empty folder that takes nothing: a MemFS would accept
+	// uploads, keep them in memory, and lose them at the next start.
+	if files == nil {
+		files = &drive.Switch{}
+	}
+
+	dav := &webdav.Handler{
+		FileSystem: files,
+		LockSystem: webdav.NewMemLS(),
+		Logger: func(r *http.Request, err error) {
+			if err != nil && activity != nil {
+				fmt.Fprintf(activity, "Files: %s %s: %v\n", r.Method, r.URL.Path, err)
+			}
+		},
+	}
+
+	readOnly, _ := files.(interface{ ReadOnly() bool })
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" && (r.Method == http.MethodOptions || r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			Index(w, r)
+
+			return
+		}
+
+		// WebDAV reports a refused upload as 404 Not Found, which GNOME Files
+		// shows as the file not existing. A plain 403 reads as what it is.
+		if readOnly != nil && readOnly.ReadOnly() && changes(r.Method) {
+			http.Error(w, "Proton Drive is read-only in this version of Carbonate", http.StatusForbidden)
+
+			return
+		}
+
+		// Depth: infinity — or no Depth at all, which means the same — would
+		// walk the whole of Drive in one request, and ask Proton for every
+		// folder in it. RFC 4918 lets a server decline, and clients then ask
+		// a level at a time.
+		if r.Method == "PROPFIND" {
+			if depth := r.Header.Get("Depth"); depth == "" || strings.EqualFold(depth, "infinity") {
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`)
+
+				return
+			}
+		}
+
+		// Files come from Drive, and in a shared folder from anyone with
+		// access to it. Served from the same address as the calendars, an
+		// HTML file opened in a browser would run as this origin; a sandbox
+		// and no sniffing keep it a file. On every response from here, not
+		// only GET's: WebDAV answers POST with the file just the same.
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+
+		// Nothing WebDAV does here needs POST; a form posted across sites
+		// is the one way left to make a browser fetch a file with a body.
+		if r.Method == http.MethodPost {
+			w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+
+			return
+		}
+
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			// The type Drive knows saves net/http from reading the start of
+			// the file to guess it — a download of a whole block, for a HEAD.
+			if fi, err := files.Stat(r.Context(), r.URL.Path); err == nil && !fi.IsDir() {
+				if typed, ok := fi.(webdav.ContentTyper); ok {
+					if ctype, err := typed.ContentType(r.Context()); err == nil && ctype != "" {
+						w.Header().Set("Content-Type", ctype)
+					}
+				}
+			}
+		}
+
+		dav.ServeHTTP(w, r)
+	})
+}
 
 // index points a browser, or a curious client, at the two collections.
 //
@@ -218,7 +413,7 @@ func Index(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Dav", davCompliance)
-		w.Header().Set("Allow", "OPTIONS, GET, HEAD")
+		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
 		w.WriteHeader(http.StatusNoContent)
 
 		return

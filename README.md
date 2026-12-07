@@ -108,25 +108,43 @@ To build it yourself, see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 ## First run
 
-Open Carbonate, sign in to Proton once, and press Start. The window shows the
-address and the bridge password to give your calendar app. Turning on **Start
-at login** asks your system for permission to run in the background, so the
-bridge is already there the next time your apps look for it — you can withdraw
-that later in your system's background app settings.
+Open Carbonate and press **Connect** next to **Calendar & Contacts**. Your
+browser opens Proton's own sign-in page; sign in there — with whatever second
+factor, security key or verification your account asks for — and Carbonate
+picks up the connection and starts serving. It never sees your Proton
+password. **Bridge settings** shows the address and the bridge password to give
+your calendar app. Turning on **Start at login** asks your system for
+permission to run in the background, so the bridge is already there the next
+time your apps look for it — you can withdraw that later in your system's
+background app settings.
 
-Signing in is the one step that cannot be automated: Proton asks for your
-password, possibly a second factor, and occasionally a human-verification
-challenge. Everything after it runs unattended.
+> [!NOTE]
+> Proton only gives calendar access to apps like this one on a **paid Proton
+> Mail plan**. On a free account the sign-in succeeds, and Carbonate then says
+> Proton refused it. Accounts connected before Proton made this change keep
+> working.
 
-The same thing from a terminal:
+**Drive** has its own Connect button, and works on free accounts too. Once
+connected, Proton Drive appears in the sidebar of GNOME Files as **Proton
+Drive**, and opens without asking for a password. It is **read-only** for now:
+browse, open and copy, but not change. **Serve to Files** stops and starts
+serving Drive, the way the bridge's own switch does for calendar and contacts;
+**Drive settings** turns the sidebar entry off and on. Under the hood carbonate runs Proton's own Drive SDK, which
+takes care of Drive's end-to-end encryption; see
+[docs/FILES-PLAN.md](docs/FILES-PLAN.md).
+
+The same thing from a terminal, which signs in through the browser too — it
+prints the address, so it can be opened on another computer as well:
 
 ```sh
-carbonate auth <username>   # log in to Proton, store an encrypted session
+carbonate auth              # calendar and contacts
+carbonate auth -drive       # Proton Drive
 carbonate serve             # serve CalDAV and CardDAV on 127.0.0.1:8080
 ```
 
-`auth` prints a randomly generated **bridge password** once. It encrypts the
-session file, and your DAV clients will use it as their password.
+The first `auth` prints a randomly generated **bridge password** once. It
+encrypts the stored sessions, and your apps will use it as their password.
+Later ones keep it.
 
 Then point a client at:
 
@@ -142,7 +160,7 @@ including the details that are easy to get wrong.
 ## Commands
 
 ```sh
-carbonate auth <username>   # log in to Proton, store an encrypted session
+carbonate auth              # sign in through the browser; -drive for Proton Drive
 carbonate calendars         # list calendars; --events to show them, --ics for raw iCalendar
 carbonate event put         # create or replace an event from iCalendar on stdin
 carbonate event delete      # delete an event by its iCalendar UID
@@ -181,7 +199,7 @@ Done:
 
 - [x] SRP login, TOTP, two-password mode, anonymous session handshake
 - [x] Encrypted session at rest, with rotated refresh tokens persisted
-- [x] Unattended login via `--password-stdin`
+- [x] Sign-in through Proton's own page in the browser, window and terminal alike
 - [x] Calendar: decrypt, reassemble, create, update, delete
 - [x] Attendees: tokens, encrypted attendee part, RSVP status
 - [x] Invitations mailed to guests over Proton's own iTIP path
@@ -206,16 +224,16 @@ reasoning.
 
 ## Scope
 
-Calendar and contacts only.
+Calendar, contacts, and Proton Drive in GNOME Files — read-only, for now.
 
 **Mail** is already handled by the official [Proton Mail
 Bridge](https://proton.me/mail/bridge), which is supported and does the job.
 
-**Files** are out of scope. Proton shipped an official [Drive
-CLI](https://proton.me/blog/proton-drive-cli) for Linux in June 2026, and
-[rclone](https://rclone.org/protondrive/) has had a Proton Drive backend for a
-while. File sync also wants WebDAV or a FUSE mount, not CalDAV — a different
-protocol and a different problem.
+**Syncing a folder** — a local copy that works offline, with ticks on what
+has been uploaded — is not what carbonate does. Drive is a network location:
+always current, never stored on the computer. Proton's
+[Drive CLI](https://proton.me/blog/proton-drive-cli) copies files in and out
+from a terminal.
 
 ## Security and risk
 

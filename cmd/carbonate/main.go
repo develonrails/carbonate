@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/develonrails/carbonate/internal/proton"
@@ -69,11 +71,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, `carbonate bridges Proton Calendar and Contacts to local CalDAV/CardDAV.
+	fmt.Fprint(w, `carbonate bridges Proton Calendar, Contacts and Drive to local CalDAV, CardDAV
+and WebDAV.
 
 Usage:
-  carbonate auth <username>   log in to Proton and store an encrypted session
-                              (-keep-bridge-password to keep the current one)
+  carbonate auth              sign in to Proton in the browser: calendar and contacts
+  carbonate auth -drive       the same for Proton Drive
   carbonate serve             serve CalDAV and CardDAV on localhost
   carbonate calendars         list calendars, and optionally their events
   carbonate event put         create or replace an event from iCalendar on stdin
@@ -82,14 +85,14 @@ Usage:
   carbonate sessions          list Proton sessions; -revoke-stale to clear old ones
   carbonate version           print the version
 
-Unattended login reads answers from stdin, one line at a time, in the order
-they are asked (password, then any two-factor code):
-
-  carbonate auth alice@proton.me --password-stdin < secret-file
+Signing in happens in the browser, on Proton's own page, with whatever second
+factor or verification the account asks for. The address can be opened on
+another computer too. Once connected, the bridge password is kept; pass
+-new-bridge-password to start over.
 
 Environment:
   CARBONATE_BRIDGE_PASSWORD   bridge password, to run unattended
-  CARBONATE_APP_VERSION       client version reported to Proton
+  CARBONATE_APP_VERSION       client version new sessions are created under
   CARBONATE_NO_INVITATIONS    do not mail guests when an event invites them
 
 Run "carbonate <command> -h" for command-specific flags.
@@ -102,8 +105,9 @@ func cmdAuth(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("auth", flag.ContinueOnError)
 	fs.SetOutput(out)
 	path := fs.String("session", "", "path to the session file (default: user config dir)")
-	passwordStdin := fs.Bool("password-stdin", false, "read the password, and any further answers, from stdin one line at a time")
-	keepBridgePassword := fs.Bool("keep-bridge-password", false, "reuse the existing bridge password instead of generating a new one")
+	drive := fs.Bool("drive", false, "connect Proton Drive instead of calendar and contacts")
+	newBridgePassword := fs.Bool("new-bridge-password", false, "start over with a new bridge password; other stored connections are forgotten")
+	keepBridgePassword := fs.Bool("keep-bridge-password", false, "keep the existing bridge password (the default once connected)")
 
 	if err := fs.Parse(reorderArgs(args, authFlagsWithValues)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -113,115 +117,235 @@ func cmdAuth(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 
-	if fs.NArg() != 1 {
-		return errors.New("auth requires exactly one argument: <username>")
+	// A username used to be required; the browser now says who signs in.
+	// One given is still checked against who did.
+	if fs.NArg() > 1 {
+		return errors.New("auth takes no arguments; you sign in in the browser")
 	}
-	username := fs.Arg(0)
+	expected := fs.Arg(0)
 
 	sessionPath, err := resolvePath(*path)
 	if err != nil {
 		return err
 	}
 
-	var p proton.Prompter = terminalPrompter{}
-	if *passwordStdin {
-		p = newStdinPrompter(os.Stdin)
+	service, target := proton.CalendarContacts, sessionPath
+	if *drive {
+		service, target = proton.Drive, session.DrivePath(sessionPath)
 	}
 
-	loginPassword, err := p.Password(fmt.Sprintf("Proton password for %s: ", username))
+	// Calendar and Drive are stored under one bridge password, the one every
+	// configured client uses. Once anything is stored it is kept, as the
+	// window does, unless starting over is asked for.
+	connected := exists(sessionPath) || exists(session.DrivePath(sessionPath))
+	keep := (connected || *keepBridgePassword) && !*newBridgePassword
+
+	// Starting over, the old password is still wanted once: to sign the old
+	// sessions out at Proton rather than leave them in the account's list.
+	// Without it they are left for Proton to expire.
+	var oldPassword string
+	if *newBridgePassword && connected {
+		oldPassword = currentBridgePassword(sessionPath)
+	}
+
+	bridgePassword, reused, err := bridgePasswordForAuth(keep)
 	if err != nil {
 		return err
 	}
 
-	// Logging in again would otherwise mint a new bridge password and break
-	// every client already configured with the old one.
-	bridgePassword, reused, err := bridgePasswordForAuth(*keepBridgePassword)
-	if err != nil {
-		return err
+	if reused {
+		if err := checkBridgePassword(sessionPath, bridgePassword); err != nil {
+			return err
+		}
 	}
 
-	// Logging in rewrites the session, so no other process may be holding it.
+	// Signing in rewrites a session, so no other process may be holding it.
 	guard, err := lockSession(sessionPath)
 	if err != nil {
 		return err
 	}
 	defer guard.Release()
 
-	sess, err := proton.Login(ctx, username, loginPassword, p)
+	fork, err := proton.BeginFork(ctx, service)
 	if err != nil {
 		return err
 	}
 
-	// Retire the session being replaced. Proton allows only so many, and an
-	// abandoned one eventually costs a later session its scope.
-	retireOldSession(ctx, sessionPath, bridgePassword, sess, out)
+	fmt.Fprintf(out, `This is a third-party application not officially supported by Proton.
+You sign in on Proton's own website; carbonate never sees your Proton password.
 
-	if err := session.Save(sessionPath, bridgePassword, sess); err != nil {
+Open this to sign in — on this computer or another — within ten minutes:
+
+  %s
+
+Waiting for you to sign in… (Ctrl-C to give up)
+`, fork.URL)
+
+	openBrowser(fork.URL)
+
+	sess, err := fork.Wait(ctx)
+	if errors.Is(err, proton.ErrPaidPlanRequired) {
+		return errors.New("Proton only allows calendar and contacts apps like this one on a paid Proton Mail plan; Drive works on any plan: carbonate auth -drive")
+	}
+
+	if err != nil {
 		return err
 	}
 
+	if expected != "" && !strings.EqualFold(expected, sess.Username) {
+		fmt.Fprintf(out, "\nNote: you signed in as %s, not %s.\n", sess.Username, expected)
+	}
+
+	// Retire the session being replaced. Proton allows only so many, and an
+	// abandoned one eventually costs a later session its scope.
+	retire := bridgePassword
+	if *newBridgePassword {
+		retire = oldPassword
+	}
+
+	retireOldSession(ctx, target, retire, out)
+
+	// Saved before anything else goes, so that a failure here loses nothing.
+	if err := session.Save(target, bridgePassword, sess); err != nil {
+		return err
+	}
+
+	if *newBridgePassword {
+		// The other connection is stored under the old password, which opens
+		// nothing any more: signed out, if that password was given, and
+		// forgotten. So is the password the window remembered.
+		for _, other := range []string{sessionPath, session.DrivePath(sessionPath)} {
+			if other == target {
+				continue
+			}
+
+			retireOldSession(ctx, other, oldPassword, out)
+			_ = os.Remove(other)
+		}
+
+		_ = session.Forget(sessionPath)
+	}
+
+	what := "Calendar and contacts"
+	if *drive {
+		what = "Drive"
+	}
+
 	if reused {
-		fmt.Fprintf(out, "\nLogged in as %s. Session written to %s\n\nYour existing bridge password still works; clients need no change.\n",
-			sess.Username, sessionPath)
+		fmt.Fprintf(out, "\n%s connected as %s. Session written to %s\n\nYour existing bridge password still works; clients need no change.\n",
+			what, sess.Username, target)
 
 		return nil
 	}
 
 	fmt.Fprintf(out, `
-Logged in as %s.
+%s connected as %s.
 
 Session written to %s
 
 Bridge password: %s
 
-This is shown once. It encrypts the session file, and your DAV clients will
-use it as their password. Store it in your password manager now.
+This is shown once. It encrypts the stored sessions, and your apps will use
+it as their password. Store it in your password manager now.
+`, what, sess.Username, target, bridgePassword)
 
-Logging in again generates a new one, which every configured client would
-then reject. Pass -keep-bridge-password to keep this one.
+	if *drive {
+		fmt.Fprintf(out, `
+Next, open the Carbonate window: it serves Drive, and puts it in the sidebar
+of GNOME Files as Proton Drive. Files can also reach it at
 
-Next, start serving: "carbonate serve", or Start in the Carbonate window. Your
-apps sign in with your full Proton email address and the bridge password, at
+  dav://%s/
+
+signed in with your full Proton email address and the bridge password.
+`, defaultAddr)
+
+		return nil
+	}
+
+	fmt.Fprintf(out, `
+Next, start serving: "carbonate serve", or the switch in the Carbonate window.
+Your apps sign in with your full Proton email address and the bridge
+password, at
 
   Calendar   http://%s/caldav/
   Contacts   http://%s/carddav/
 
 unless serve is given a different -addr.
-`, sess.Username, sessionPath, bridgePassword, defaultAddr, defaultAddr)
+`, defaultAddr, defaultAddr)
 
 	return nil
 }
 
-// retireOldSession revokes the session this login replaces, when it can be
-// read. Failing to is not worth stopping a successful login over, so it is
-// reported and passed by.
-func retireOldSession(ctx context.Context, path, bridgePassword string, fresh *session.Session, out io.Writer) {
-	old, err := session.Load(path, bridgePassword)
-	if err != nil {
-		// A new bridge password, or no session at all: nothing we can open.
-		return
+// currentBridgePassword asks for the password everything is stored under
+// now, for signing it out when starting over. CARBONATE_BRIDGE_PASSWORD
+// answers for it; at a terminal, an empty answer skips it. One that opens
+// nothing is no use, and is dropped.
+func currentBridgePassword(sessionPath string) string {
+	password := os.Getenv("CARBONATE_BRIDGE_PASSWORD")
+	if password == "" {
+		buf, err := terminalPrompter{}.Password("Current bridge password, to sign out the old connections (Enter to skip): ")
+		if err != nil {
+			return ""
+		}
+
+		password = string(buf)
 	}
 
-	if old.UID == "" || old.UID == fresh.UID {
-		return
+	if password == "" || checkBridgePassword(sessionPath, password) != nil {
+		return ""
 	}
 
-	// Resuming rotates the refresh token. Handing over the file the session
-	// is about to be written to means the rotation is kept whatever happens
-	// next.
-	conn, err := proton.Resume(ctx, session.NewFile(path, bridgePassword, fresh))
-	if err != nil {
-		return
-	}
-	defer conn.Close()
+	return password
+}
 
-	if err := conn.RevokeSession(ctx, old.UID); err != nil {
-		fmt.Fprintf(out, "Note: the previous Proton session could not be retired (%v).\n", err)
+func exists(path string) bool {
+	_, err := os.Stat(path)
+
+	return err == nil
+}
+
+// checkBridgePassword makes sure a kept bridge password opens what is
+// stored, before anything is signed in with it.
+func checkBridgePassword(sessionPath, bridgePassword string) error {
+	for _, p := range []string{sessionPath, session.DrivePath(sessionPath)} {
+		if !exists(p) {
+			continue
+		}
+
+		if _, err := session.Load(p, bridgePassword); err != nil {
+			return fmt.Errorf("that bridge password does not open %s (%w); give the right one, or start over with -new-bridge-password", p, err)
+		}
+	}
+
+	return nil
+}
+
+// openBrowser tries to open the sign-in page. Inside the Flatpak, xdg-open
+// goes through the portal. Without a desktop it fails quietly: the address
+// is printed above, for opening anywhere.
+func openBrowser(url string) {
+	cmd := exec.Command("xdg-open", url)
+	cmd.Stdout, cmd.Stderr = nil, nil
+
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
 	}
 }
 
-// bridgePasswordForAuth returns the password to encrypt the new session with,
-// reporting whether an existing one was kept.
+// retireOldSession signs out the session a new sign-in replaces, when it can
+// be read. Failing to is not worth stopping a successful sign-in over.
+func retireOldSession(ctx context.Context, path, bridgePassword string, out io.Writer) {
+	old, err := session.Load(path, bridgePassword)
+	if err != nil {
+		// No session, or one under another password: nothing to open.
+		return
+	}
+
+	if err := proton.SignOut(ctx, old); err != nil {
+		fmt.Fprintf(out, "Note: the previous Proton session could not be signed out (%v).\n", err)
+	}
+}
+
 func bridgePasswordForAuth(keep bool) (string, bool, error) {
 	if !keep {
 		password, err := session.NewBridgePassword()

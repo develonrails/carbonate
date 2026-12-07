@@ -1,0 +1,22 @@
+{
+  "name": "carbonate-drive-helper",
+  "private": true,
+  "description": "Serves Proton Drive to carbonate over a local socket, through Proton's own Drive SDK.",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node24 --alias:openpgp/lightweight=openpgp --legal-comments=external --outfile=dist/drive-helper.mjs",
+    "check": "tsc -p . --pretty false | grep -v '^node_modules/' | (! grep .)",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@protontech/crypto": "2.2.0",
+    "@protontech/drive-sdk": "0.25.0",
+    "ky": "2.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "esbuild-wasm": "0.25.12",
+    "typescript": "5.9.3"
+  }
+}

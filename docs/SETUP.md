@@ -1,7 +1,8 @@
 # Connecting a client
 
 `carbonate serve` listens on `127.0.0.1:8080`. Sign in as your Proton address
-with the bridge password printed by `carbonate auth`.
+with the bridge password Carbonate shows — in Bridge settings, or printed by
+`carbonate auth` the first time.
 
 | | |
 |---|---|
@@ -21,7 +22,7 @@ book together. **Settings → Online Accounts → Calendar, Contacts and Files**
 | Server Address | `http://127.0.0.1:8080/` |
 | Username | your full Proton address, `you@proton.me` |
 | Password | the bridge password |
-| Files | leave empty |
+| Files | leave empty, then switch Files off (see below) |
 | Calendar (CalDAV) | optional: `http://127.0.0.1:8080/caldav/` |
 | Contacts (CardDAV) | optional: `http://127.0.0.1:8080/carddav/` |
 
@@ -36,9 +37,14 @@ one is `https://`. carbonate speaks plain HTTP on the loopback interface, so
 the TLS handshake fails and the dialog reports `Cannot find WebDAV endpoint` —
 which reads like carbonate is not there at all.
 
-**Leave Files empty.** carbonate serves no files. GNOME Online Accounts still
-records `FilesEnabled=true`, which leaves GNOME Files trying to mount something
-that will never answer; turn Files off in the account once it is created.
+**Switch Files off, and let Carbonate add Proton Drive.** carbonate serves
+Proton Drive from the root of the address, so an account with Files on does
+mount it — but GNOME names that place after the account, and it shows up as
+`you@proton.me`. Carbonate adds a bookmark called **Proton Drive** instead,
+with the bridge password stored where Files finds it (**Drive settings → Show
+in the sidebar**, on by default once Drive is connected). Turn Files off in
+the account, so that Drive is in the sidebar once, under its own name. Files
+on works too, if you would rather have it there.
 
 The two protocol fields can stay empty. Given only the server address, GNOME
 asks `/` for a principal, finds none, and carries on to `/.well-known/caldav`

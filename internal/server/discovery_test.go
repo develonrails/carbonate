@@ -19,6 +19,8 @@ import (
 	"github.com/develonrails/carbonate/internal/calendar"
 	"github.com/develonrails/carbonate/internal/carddav"
 	"github.com/develonrails/carbonate/internal/contacts"
+
+	"golang.org/x/net/webdav"
 )
 
 // oneCalendar is an account with a single empty calendar: enough to be found,
@@ -72,10 +74,38 @@ const (
 
 // bridge is everything Serve puts behind its listener, over fake stores.
 func bridge(log io.Writer) http.Handler {
+	return bridgeWithFiles(log, nil)
+}
+
+// bridgeWithFiles is the bridge with files on its root, as when Drive is
+// connected.
+func bridgeWithFiles(log io.Writer, files webdav.FileSystem) http.Handler {
 	calendars := caldav.New(oneCalendar{}, io.Discard)
 	addressBook := carddav.New(noContacts{})
 
-	return Authenticated(testUser, testPassword, Logged(Routes(calendars.Handler(), addressBook.Handler()), log))
+	return Authenticated(testUser, testPassword, Logged(Routes(calendars.Handler(), addressBook.Handler(), files, log), log))
+}
+
+// someFiles is a root with something in it: a folder and a file.
+func someFiles(t *testing.T) webdav.FileSystem {
+	t.Helper()
+
+	fs := webdav.NewMemFS()
+	ctx := context.Background()
+
+	if err := fs.Mkdir(ctx, "/Photos", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := fs.OpenFile(ctx, "/notes.txt", os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.Write([]byte("hello"))
+	f.Close()
+
+	return fs
 }
 
 // TestServeForAClient keeps a bridge over fake stores listening, so that a
@@ -199,8 +229,26 @@ func collectionsIn(t *testing.T, body, home, kind string) []string {
 // evolution-data-server 3.60: the root first, then the well-known address for
 // each protocol, the principal it leads to, and the home set that names the
 // collections.
+//
+// With Drive connected the root is a folder of files, and answers a PROPFIND
+// with their listing rather than the plain index. The search has to carry on
+// past it all the same, so the route is walked both ways.
 func TestServerAddressAloneFindsBoth(t *testing.T) {
-	server := httptest.NewServer(bridge(io.Discard))
+	for _, root := range []struct {
+		name  string
+		files webdav.FileSystem
+	}{
+		{"empty root", nil},
+		{"Drive on the root", someFiles(t)},
+	} {
+		t.Run(root.name, func(t *testing.T) {
+			findsBoth(t, bridgeWithFiles(io.Discard, root.files))
+		})
+	}
+}
+
+func findsBoth(t *testing.T, bridge http.Handler) {
+	server := httptest.NewServer(bridge)
 	defer server.Close()
 
 	for _, c := range []struct {

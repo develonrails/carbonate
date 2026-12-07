@@ -26,6 +26,16 @@ type prefs struct {
 	// Address is the last one served on, so that starting at login serves
 	// where the already-configured clients are looking.
 	Address string `json:"address,omitempty"`
+
+	// ShowInFiles puts Proton Drive in the sidebar of GNOME Files under its
+	// own name. FilesBookmark is the bookmark that was added, so that it can
+	// be taken out again — or replaced when the address or account changes.
+	ShowInFiles   bool   `json:"showInFiles,omitempty"`
+	FilesBookmark string `json:"filesBookmark,omitempty"`
+
+	// FilesOff keeps Drive from being served while the bridge runs. Off
+	// rather than on, so that Drive is served unless someone said not to.
+	FilesOff bool `json:"filesOff,omitempty"`
 }
 
 // defaultAddress is where clients are told to look, and so where a bridge

@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"golang.org/x/net/webdav"
 )
 
 func reached() (http.Handler, *bool) {
@@ -163,5 +167,161 @@ func TestIndexAdvertisesDAVOnGet(t *testing.T) {
 
 	if dav := rec.Result().Header.Get("Dav"); dav == "" {
 		t.Error("the index page carries no Dav header")
+	}
+}
+
+func TestRootServesFilesAndStillAnswersOptions(t *testing.T) {
+	root := Root(nil, nil)
+
+	rec := httptest.NewRecorder()
+	root.ServeHTTP(rec, httptest.NewRequest(http.MethodOptions, "/", nil))
+
+	if dav := rec.Header().Get("Dav"); !strings.Contains(dav, "1") || !strings.Contains(dav, "calendar-access") {
+		t.Errorf("OPTIONS / Dav = %q; GNOME Online Accounts needs class 1 there", dav)
+	}
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("PROPFIND", "/", nil)
+	req.Header.Set("Depth", "1")
+	root.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND / = %d; GVfs mounts the root as a folder", rec.Code)
+	}
+}
+
+func TestReadOnlyFilesRefuseWithForbidden(t *testing.T) {
+	root := Root(readOnlyFS{webdav.NewMemFS()}, nil)
+
+	for _, method := range []string{http.MethodPut, "MKCOL", http.MethodDelete, "MOVE"} {
+		rec := httptest.NewRecorder()
+		root.ServeHTTP(rec, httptest.NewRequest(method, "/upload.txt", strings.NewReader("x")))
+
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s on read-only files = %d, want 403 so GNOME Files says permission denied", method, rec.Code)
+		}
+	}
+}
+
+type readOnlyFS struct{ webdav.FileSystem }
+
+func (readOnlyFS) ReadOnly() bool { return true }
+
+func TestRootWithoutDriveTakesNothing(t *testing.T) {
+	root := Root(nil, nil)
+
+	for _, method := range []string{http.MethodPut, "MKCOL", "LOCK"} {
+		rec := httptest.NewRecorder()
+		root.ServeHTTP(rec, httptest.NewRequest(method, "/upload.txt", strings.NewReader("x")))
+
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s with no Drive = %d; it must not be kept in memory", method, rec.Code)
+		}
+	}
+}
+
+func TestRootDeclinesInfiniteDepth(t *testing.T) {
+	root := Root(nil, nil)
+
+	for _, depth := range []string{"", "infinity", "Infinity"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("PROPFIND", "/", nil)
+		if depth != "" {
+			req.Header.Set("Depth", depth)
+		}
+
+		root.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "propfind-finite-depth") {
+			t.Errorf("PROPFIND with Depth %q = %d %q; one request must not walk all of Drive", depth, rec.Code, rec.Body.String())
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("PROPFIND", "/", nil)
+	req.Header.Set("Depth", "1")
+	root.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND with Depth 1 = %d", rec.Code)
+	}
+}
+
+func TestFilesAreServedSandboxed(t *testing.T) {
+	fs := webdav.NewMemFS()
+	f, _ := fs.OpenFile(context.Background(), "/page.html", os.O_CREATE|os.O_WRONLY, 0o644)
+	f.Write([]byte("<script>alert(1)</script>"))
+	f.Close()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, "PROPFIND"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/page.html", nil)
+		req.Header.Set("Depth", "0")
+		Root(fs, nil).ServeHTTP(rec, req)
+
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
+			t.Errorf("%s served a file able to run as this origin: %v", method, rec.Header())
+		}
+
+		// WebDAV would answer POST with the file; nothing here needs it.
+		if method == http.MethodPost && (rec.Code != http.StatusMethodNotAllowed || strings.Contains(rec.Body.String(), "<script>")) {
+			t.Errorf("POST = %d %q", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestOnlyTheBridgesOwnAddressIsAnswered(t *testing.T) {
+	handler := LocalOnly("127.0.0.1:8080", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+
+	for host, want := range map[string]int{
+		"127.0.0.1:8080":        http.StatusOK,
+		"localhost:8080":        http.StatusOK,
+		"[::1]:8080":            http.StatusOK,
+		"rebound.example:8080":  http.StatusForbidden,
+		"evil.example":          http.StatusForbidden,
+		"127.0.0.1.nip.io:8080": http.StatusForbidden,
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = host
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != want {
+			t.Errorf("Host %s = %d, want %d", host, rec.Code, want)
+		}
+	}
+}
+
+func TestTheFilesPasswordOpensFilesOnly(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	guarded := Authenticated("user@proton.me", "bridge-password", inner)
+
+	files := FilesPassword("bridge-password")
+	if files == "bridge-password" || files == "" || files == FilesPassword("another-password") {
+		t.Fatalf("FilesPassword = %q", files)
+	}
+
+	for _, c := range []struct {
+		user, pass, path string
+		want             int
+	}{
+		{FilesUser, files, "/", http.StatusOK},
+		{FilesUser, files, "/Photos/cat.png", http.StatusOK},
+		{FilesUser, files, "/caldav/", http.StatusUnauthorized},
+		{FilesUser, files, "/carddav/principal/", http.StatusUnauthorized},
+		{FilesUser, files, "/.well-known/caldav", http.StatusUnauthorized},
+		{FilesUser, files, "/x/../caldav/principal/", http.StatusUnauthorized},
+		{FilesUser, "bridge-password", "/", http.StatusUnauthorized},
+		{"user@proton.me", files, "/", http.StatusUnauthorized},
+		{"user@proton.me", "bridge-password", "/caldav/", http.StatusOK},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, c.path, nil)
+		req.SetBasicAuth(c.user, c.pass)
+		guarded.ServeHTTP(rec, req)
+
+		if rec.Code != c.want {
+			t.Errorf("%s on %s = %d, want %d", c.user, c.path, rec.Code, c.want)
+		}
 	}
 }
