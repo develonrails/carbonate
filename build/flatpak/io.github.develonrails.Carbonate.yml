@@ -43,6 +43,14 @@ finish-args:
   # it: it runs in a sandbox of its own (internal/drive/helper.go).
   - --filesystem=xdg-config/gtk-3.0
 
+  # Proton Drive in the cloud section of GNOME Files' sidebar (sidebar.go):
+  # Files opens it as a local folder, which for a WebDAV location is GVfs's
+  # FUSE path — there only while it is mounted, so carbonate mounts it. GIO
+  # inside the sandbox can only do that through GVfs's daemons. This also
+  # reaches the user's other GVfs locations; carbonate only ever mounts and
+  # unmounts its own.
+  - --talk-name=org.gtk.vfs.*
+
 modules:
   # The Drive helper: Proton's Drive SDK under Node, bundled to one file.
   # Built offline from drive-helper/package-lock.json — the packages are

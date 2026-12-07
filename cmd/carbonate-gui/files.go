@@ -106,6 +106,8 @@ func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
 				done(u.prefs.ShowInFiles)
 			}
 
+			u.sidebar.update()
+
 			if err != nil {
 				u.fail("Could not change "+places.Label+" in Files", err)
 
@@ -137,6 +139,7 @@ func (u *ui) driveGroup() *adw.PreferencesGroup {
 	group.SetTitle("Drive")
 
 	serve := adw.NewSwitchRow()
+	u.serveSwitch = serve
 	serve.SetTitle("Serve to Files")
 	serve.SetSubtitle("Stopped")
 	group.Add(serve)
@@ -162,6 +165,8 @@ func (u *ui) driveGroup() *adw.PreferencesGroup {
 		default:
 			setServe(false, "Stopped")
 		}
+
+		u.sidebar.update()
 	}
 	u.renderFiles()
 

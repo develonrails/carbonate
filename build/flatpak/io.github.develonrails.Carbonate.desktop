@@ -10,3 +10,8 @@ Terminal=false
 Type=Application
 StartupNotify=true
 X-GNOME-UsesNotifications=true
+Implements=org.freedesktop.CloudProviders
+
+[org.freedesktop.CloudProviders]
+BusName=io.github.develonrails.Carbonate.CloudProviders
+ObjectPath=/io/github/develonrails/Carbonate/CloudProviders
