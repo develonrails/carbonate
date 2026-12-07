@@ -33,7 +33,7 @@ func TestCalendarSegment(t *testing.T) {
 
 // Proton IDs are base64 with padding, which has no place in a URL path.
 func TestTokenIsURLSafe(t *testing.T) {
-	id := "7WcS1DSkFTERiPA3YO1zL3Qm+yC/vTQBjZwfINezH775Xxq2XManNs8xTpJTiNwCTTMZPWmhWGohMKWJUxxt3cw=="
+	id := "9jYg7SjjPvttfbfMLZuPjII4+Oo/QmzBinnpy3MPNZEPFqzi0OZUrNsPqPdQ1Og7YN8gKkgboxhQGTa3VyR208O=="
 
 	got := token(id)
 

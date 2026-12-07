@@ -140,9 +140,9 @@ thing under **Activity**.
 $ carbonate serve -log
 15:04:38 PROPFIND  /caldav/principal/calendars/12081a3d…/ 207 6ms
 15:04:38 REPORT    /caldav/principal/calendars/12081a3d…/ 207 8ms
-carbonate: calendar 7WcS1DSk…: Proton reports a change (LU4nT24F…)
-carbonate: calendar 7WcS1DSk…: read 14 events from Proton
-carbonate: calendar 7WcS1DSk…: created meeting@example.com
+carbonate: calendar 9jYg7Sjj…: Proton reports a change (Qm4hZx7R…)
+carbonate: calendar 9jYg7Sjj…: read 14 events from Proton
+carbonate: calendar 9jYg7Sjj…: created meeting@example.com
 ```
 
 Read it in two halves. Lines with a time and a status are what your client
@@ -166,8 +166,8 @@ A contact or an event carbonate cannot serve is named in the log and then left
 out, rather than failing the listing:
 
 ```
-carbonate: calendar 7WcS1DSk…: event G4Vr95GC… cannot be decrypted, so it is not being served
-carbonate: calendar 7WcS1DSk…: event party@example.com cannot be served: ical: malformed content line
+carbonate: calendar 9jYg7Sjj…: event Tn8wKc2P… cannot be decrypted, so it is not being served
+carbonate: calendar 9jYg7Sjj…: event party@example.com cannot be served: ical: malformed content line
 ```
 
 One unreadable item must not hide every readable one. That distinction is the
@@ -181,7 +181,7 @@ is in the Proton web app and not in your client.
 ### Events signed by someone else
 
 ```
-carbonate: calendar 7WcS1DSk…: read 14 events from Proton (3 signed by a key we do not hold)
+carbonate: calendar 9jYg7Sjj…: read 14 events from Proton (3 signed by a key we do not hold)
 ```
 
 This one is normal and needs nothing done about it. A signature says who wrote
