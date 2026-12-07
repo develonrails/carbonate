@@ -422,9 +422,10 @@ reproducing what they found in scratch tests; all fixed, with a test each:
 - **Changes are limited to four at once**, as listings are; move, copy and
   trash are aborted when carbonate gives up on them.
 
-Left for later: Drive's single-request upload for small files sits behind a
-Proton rollout flag (`DriveSmallFileUpload`); switching it on blindly could
-meet an endpoint not enabled for the account.
+Drive's single-request upload for small files sits behind a Proton rollout
+flag (`DriveSmallFileUpload`). The helper asks Proton's flag service for it,
+as Proton's apps do, once an hour, and never assumes it on; on 7 December it
+was off for the test account.
 
 Known limits:
 
