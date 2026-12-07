@@ -21,11 +21,12 @@ import (
 // rather than shown as something that cannot be opened.
 var Reserved = map[string]bool{"caldav": true, "carddav": true, ".well-known": true}
 
-// errReadOnly answers every attempt to change anything. WebDAV reports it as
-// 403 Forbidden, and GNOME Files as "permission denied".
+// errReadOnly answers every attempt to change what cannot be changed. WebDAV
+// reports it as 403 Forbidden, and GNOME Files as "permission denied".
 var errReadOnly = os.ErrPermission
 
-// FS is Drive as a read-only webdav.FileSystem.
+// FS is Drive as a webdav.FileSystem: read-only, unless its Source is also a
+// Writer.
 type FS struct {
 	src Source
 
@@ -67,6 +68,21 @@ func (f *FS) remember(dir string, entries []Entry) {
 	for _, e := range entries {
 		if validName(e.Name) {
 			f.known[path.Join(dir, e.Name)] = knownEntry{e: e, seen: now}
+		}
+	}
+}
+
+// forget drops what is known of p and everything beneath it, after a change:
+// a listing's answer from before it is no longer true.
+func (f *FS) forget(paths ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for k := range f.known {
+		for _, p := range paths {
+			if k == p || strings.HasPrefix(k, strings.TrimSuffix(p, "/")+"/") {
+				delete(f.known, k)
+			}
 		}
 	}
 }
@@ -128,7 +144,7 @@ func (f *FS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 
 func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
-		return nil, errReadOnly
+		return f.create(ctx, name, flag)
 	}
 
 	fi, err := f.Stat(ctx, name)
@@ -143,11 +159,231 @@ func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode)
 
 // ReadOnly tells the server to refuse changes before they reach WebDAV, which
 // would otherwise report a refused upload as 404 Not Found.
-func (f *FS) ReadOnly() bool { return true }
+func (f *FS) ReadOnly() bool { return f.writer() == nil }
 
-func (f *FS) Mkdir(context.Context, string, os.FileMode) error { return errReadOnly }
-func (f *FS) RemoveAll(context.Context, string) error          { return errReadOnly }
-func (f *FS) Rename(context.Context, string, string) error     { return errReadOnly }
+func (f *FS) writer() Writer {
+	w, _ := f.src.(Writer)
+
+	return w
+}
+
+// changeable resolves name to a path that may be changed: not the top of
+// Drive, not under carbonate's own names, and named as Drive can hold it.
+func (f *FS) changeable(name string) (string, Writer, error) {
+	w := f.writer()
+	p := clean(name)
+
+	if w == nil || p == "/" || reserved(p) || !validName(path.Base(p)) {
+		return "", nil, errReadOnly
+	}
+
+	return p, w, nil
+}
+
+// create opens a file for writing, which is how WebDAV uploads — PUT — and
+// nothing else: O_TRUNC with O_RDWR or O_WRONLY. Anything else that would
+// write, such as the O_RDWR a property change asks for, would otherwise
+// upload an empty file over the one there.
+func (f *FS) create(ctx context.Context, name string, flag int) (webdav.File, error) {
+	if flag&os.O_TRUNC == 0 || flag&os.O_APPEND != 0 || flag&(os.O_WRONLY|os.O_RDWR) == 0 {
+		return nil, errReadOnly
+	}
+
+	p, w, err := f.changeable(name)
+	if err != nil {
+		return nil, err
+	}
+
+	// WebDAV answers "not found" here with 409 Conflict, as RFC 4918 asks
+	// for an upload into a folder that is not there.
+	parent, err := f.stat(ctx, path.Dir(p))
+	if err != nil || !parent.IsDir() {
+		return nil, os.ErrNotExist
+	}
+
+	if e, err := f.stat(ctx, p); err == nil && e.IsDir() {
+		return nil, errReadOnly
+	}
+
+	return &upload{fs: f, w: w, ctx: ctx, path: p, size: sizeFrom(ctx)}, nil
+}
+
+func (f *FS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
+	p, w, err := f.changeable(name)
+	if err != nil {
+		return err
+	}
+
+	defer f.forget(p)
+
+	return w.Mkdir(ctx, p)
+}
+
+// RemoveAll moves to Drive's trash: from GNOME Files, delete as well as move
+// to trash. Restoring is done in Proton's own apps.
+func (f *FS) RemoveAll(ctx context.Context, name string) error {
+	p, w, err := f.changeable(name)
+	if err != nil {
+		return err
+	}
+
+	defer f.forget(p)
+
+	return w.Trash(ctx, p)
+}
+
+func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
+	from, w, err := f.changeable(oldName)
+	if err != nil {
+		return err
+	}
+
+	to, _, err := f.changeable(newName)
+	if err != nil {
+		return err
+	}
+
+	defer f.forget(from, to)
+
+	return w.Move(ctx, from, to)
+}
+
+// Copy has Proton copy within Drive. The server calls it for COPY instead of
+// WebDAV's own, which would download every file and upload it again.
+func (f *FS) Copy(ctx context.Context, oldName, newName string) error {
+	from, w, err := f.changeable(oldName)
+	if err != nil {
+		return err
+	}
+
+	to, _, err := f.changeable(newName)
+	if err != nil {
+		return err
+	}
+
+	defer f.forget(to)
+
+	return w.Copy(ctx, from, to)
+}
+
+type sizeKey struct{}
+
+// WithSize tells an upload how long the client said its body is, so that one
+// that comes up short is refused rather than stored. The server sets it from
+// Content-Length; webdav.FileSystem has no other way to hear it.
+func WithSize(ctx context.Context, size int64) context.Context {
+	return context.WithValue(ctx, sizeKey{}, size)
+}
+
+func sizeFrom(ctx context.Context) int64 {
+	if size, ok := ctx.Value(sizeKey{}).(int64); ok && size >= 0 {
+		return size
+	}
+
+	return -1
+}
+
+// errShort ends an upload whose body did not come to the size it announced.
+var errShort = errors.New("the upload ended before all of it arrived")
+
+// upload is a file being written. What is written streams straight through
+// to the helper, and on to Proton, as it arrives: nothing is held whole, in
+// memory or on disk. Close waits for Drive to have it.
+type upload struct {
+	fs   *FS
+	w    Writer
+	ctx  context.Context
+	path string
+	size int64
+
+	mu      sync.Mutex
+	pipe    *io.PipeWriter
+	done    chan error
+	written int64
+	closed  bool
+}
+
+func (u *upload) start() {
+	if u.pipe != nil {
+		return
+	}
+
+	r, w := io.Pipe()
+	u.pipe, u.done = w, make(chan error, 1)
+
+	go func() {
+		err := u.w.Write(u.ctx, u.path, u.size, r)
+
+		// Whatever the helper did not read is not going anywhere.
+		r.CloseWithError(errors.Join(err, errors.New("the upload stopped")))
+		u.done <- err
+	}()
+}
+
+func (u *upload) Write(p []byte) (int, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if u.closed {
+		return 0, os.ErrClosed
+	}
+
+	u.start()
+
+	n, err := u.pipe.Write(p)
+	u.written += int64(n)
+
+	return n, err
+}
+
+// Close finishes the upload, or abandons it: one that came up short of its
+// size, or whose client went away, is ended with an error, so that the
+// helper aborts it and Drive keeps nothing of it.
+func (u *upload) Close() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if u.closed {
+		return nil
+	}
+
+	u.closed = true
+	u.start()
+
+	switch {
+	case u.ctx.Err() != nil:
+		u.pipe.CloseWithError(u.ctx.Err())
+	case u.size >= 0 && u.written != u.size:
+		u.pipe.CloseWithError(errShort)
+	default:
+		u.pipe.Close()
+	}
+
+	err := <-u.done
+
+	u.fs.forget(u.path)
+
+	if err == nil && u.size >= 0 && u.written != u.size {
+		return errShort
+	}
+
+	return err
+}
+
+func (u *upload) Stat() (os.FileInfo, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	return info{Entry{Name: path.Base(u.path), Type: "file", Size: u.written, Mtime: time.Now()}}, nil
+}
+
+func (u *upload) Read([]byte) (int, error) {
+	return 0, errors.New("a file being uploaded cannot be read")
+}
+func (u *upload) Seek(int64, int) (int64, error) {
+	return 0, errors.New("a file being uploaded cannot seek")
+}
+func (u *upload) Readdir(int) ([]os.FileInfo, error) { return nil, errors.New("not a folder") }
 
 // info is an Entry as os.FileInfo.
 type info struct{ e Entry }
@@ -160,10 +396,10 @@ func (i info) Sys() any           { return nil }
 
 func (i info) Mode() fs.FileMode {
 	if i.IsDir() {
-		return fs.ModeDir | 0o555
+		return fs.ModeDir | 0o755
 	}
 
-	return 0o444
+	return 0o644
 }
 
 // ContentType saves WebDAV from sniffing the type, which would mean fetching
@@ -334,6 +570,18 @@ func (s *Switch) ReadOnly() bool {
 	ro, ok := s.current().(interface{ ReadOnly() bool })
 
 	return ok && ro.ReadOnly()
+}
+
+// Copy copies within what is served now, if it can.
+func (s *Switch) Copy(ctx context.Context, oldName, newName string) error {
+	c, ok := s.current().(interface {
+		Copy(context.Context, string, string) error
+	})
+	if !ok {
+		return errReadOnly
+	}
+
+	return c.Copy(ctx, oldName, newName)
 }
 
 func (s *Switch) Mkdir(ctx context.Context, name string, perm os.FileMode) error {

@@ -339,7 +339,7 @@ function startServer(data: Uint8Array, opts: Parameters<typeof fakeDownloads>[1]
     const tree = { resolve: async () => entry, list: async () => new Map() } as unknown as Tree;
 
     const socket = join(mkdtempSync(join(tmpdir(), 'helper-test-')), 's');
-    const server = serve({ tree, content, downloads, touch: async () => {}, log: () => {} }, socket, () => {});
+    const server = serve({ tree, content, downloads, writes: {} as never, touch: async () => {}, log: () => {} }, socket, () => {});
 
     return { downloads, content, socket, server };
 }

@@ -26,7 +26,8 @@
       travel back to Proton, encrypted again before they leave.
     </p>
     <p>
-      Proton Drive shows up in the sidebar of GNOME Files, read-only for now.
+      Proton Drive shows up in the sidebar of GNOME Files, to browse, open,
+      upload, rename, move and delete — deleted files go to Drive's trash.
       You sign in on Proton's own website; Carbonate never sees your Proton
       password.
     </p>
@@ -37,7 +38,7 @@
       <li>Contacts over CardDAV, decrypted locally</li>
       <li>Recurring events, exceptions to a series, and reminders</li>
       <li>Guests are invited by mail, the way Proton does it</li>
-      <li>Proton Drive in GNOME Files: browse, open and copy</li>
+      <li>Proton Drive in GNOME Files: browse, open, upload, rename and move</li>
       <li>Nothing leaves your machine unencrypted, and nothing is sent anywhere but Proton</li>
     </ul>
   </description>

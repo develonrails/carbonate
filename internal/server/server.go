@@ -11,6 +11,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -295,6 +297,20 @@ func LocalOnly(addr string, next http.Handler) http.Handler {
 	})
 }
 
+// unsupported are the methods files never take, read-only or not. A property
+// change would open the file for writing and upload nothing over it; LOCK on
+// a name that is not there creates an empty file, and a lock kept in memory
+// protects nothing in a Drive that changes elsewhere. GNOME Files uses none
+// of them.
+func unsupported(method string) bool {
+	switch method {
+	case "PROPPATCH", "LOCK", "UNLOCK":
+		return true
+	}
+
+	return false
+}
+
 // changes reports whether a WebDAV method would change something.
 func changes(method string) bool {
 	switch method {
@@ -344,9 +360,21 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 		// WebDAV reports a refused upload as 404 Not Found, which GNOME Files
 		// shows as the file not existing. A plain 403 reads as what it is.
 		if readOnly != nil && readOnly.ReadOnly() && changes(r.Method) {
-			http.Error(w, "Proton Drive is read-only in this version of Carbonate", http.StatusForbidden)
+			http.Error(w, "Proton Drive cannot be changed right now", http.StatusForbidden)
 
 			return
+		}
+
+		if unsupported(r.Method) {
+			http.Error(w, r.Method+" is not supported here", http.StatusForbidden)
+
+			return
+		}
+
+		// The size the client announced goes with the upload, so that one
+		// that comes up short is refused instead of stored.
+		if r.Method == http.MethodPut && r.ContentLength >= 0 {
+			r = r.WithContext(drive.WithSize(r.Context(), r.ContentLength))
 		}
 
 		// Depth: infinity — or no Depth at all, which means the same — would
@@ -380,6 +408,12 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 			return
 		}
 
+		if c, ok := files.(copier); ok && r.Method == "COPY" {
+			copyWithin(w, r, files, c)
+
+			return
+		}
+
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			// The type Drive knows saves net/http from reading the start of
 			// the file to guess it — a download of a whole block, for a HEAD.
@@ -394,6 +428,91 @@ func Root(files webdav.FileSystem, activity io.Writer) http.Handler {
 
 		dav.ServeHTTP(w, r)
 	})
+}
+
+// copier copies within the file system, without the contents passing
+// through: Drive does it on Proton's side.
+type copier interface {
+	Copy(ctx context.Context, from, to string) error
+}
+
+// copyWithin answers COPY as RFC 4918 asks — Destination on this host,
+// Overwrite honoured, 201 for something new and 204 for something replaced —
+// with Proton doing the copying. WebDAV's own COPY reads every file and
+// writes it again; for a folder in Drive that is all of it downloaded and
+// uploaded, to make what Proton can make in one request.
+func copyWithin(w http.ResponseWriter, r *http.Request, files webdav.FileSystem, c copier) {
+	dest, err := url.Parse(r.Header.Get("Destination"))
+	if err != nil || dest.Path == "" {
+		http.Error(w, "a COPY needs a Destination", http.StatusBadRequest)
+
+		return
+	}
+
+	if dest.Host != "" && dest.Host != r.Host {
+		http.Error(w, "copying to another server is not done here", http.StatusBadGateway)
+
+		return
+	}
+
+	from, to := path.Clean("/"+r.URL.Path), path.Clean("/"+dest.Path)
+	if from == to {
+		http.Error(w, "source and destination are the same", http.StatusForbidden)
+
+		return
+	}
+
+	ctx := r.Context()
+
+	if _, err := files.Stat(ctx, from); err != nil {
+		http.Error(w, "nothing to copy there", http.StatusNotFound)
+
+		return
+	}
+
+	status := http.StatusCreated
+
+	if _, err := files.Stat(ctx, to); err == nil {
+		if strings.EqualFold(r.Header.Get("Overwrite"), "F") {
+			http.Error(w, "something is already there", http.StatusPreconditionFailed)
+
+			return
+		}
+
+		// What it replaces goes to Drive's trash, from where it can be
+		// restored.
+		if err := files.RemoveAll(ctx, to); err != nil {
+			http.Error(w, err.Error(), davStatus(err))
+
+			return
+		}
+
+		status = http.StatusNoContent
+	}
+
+	if err := c.Copy(ctx, from, to); err != nil {
+		http.Error(w, err.Error(), davStatus(err))
+
+		return
+	}
+
+	w.WriteHeader(status)
+}
+
+// davStatus is the status RFC 4918 gives a failed change: no parent is a
+// conflict, a taken name a failed precondition, the rest forbidden or, when
+// Proton failed, a bad gateway.
+func davStatus(err error) int {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return http.StatusConflict
+	case errors.Is(err, os.ErrExist):
+		return http.StatusPreconditionFailed
+	case errors.Is(err, os.ErrPermission):
+		return http.StatusForbidden
+	}
+
+	return http.StatusBadGateway
 }
 
 // index points a browser, or a curious client, at the two collections.
