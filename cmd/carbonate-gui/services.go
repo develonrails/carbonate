@@ -46,7 +46,7 @@ func (s *serviceRow) title() string {
 
 func (s *serviceRow) blurb() string {
 	if s.service == proton.Drive {
-		return "Your Proton Drive in Files, through GNOME Online Accounts. Read-only for now."
+		return "Your Proton Drive in Files, through GNOME Online Accounts."
 	}
 
 	return "For GNOME Calendar, Contacts, Thunderbird and more. Requires a paid Proton Mail plan."

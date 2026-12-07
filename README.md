@@ -26,7 +26,7 @@ decrypted on your own machine; you sign in on Proton's own website.
 
 > **Status: calendars and contacts both work**, in both directions, verified
 > against a live Proton account — attendees, reminders, recurring events and
-> invitations included. **Drive works read-only** in GNOME Files. See
+> invitations included. **Drive works** in GNOME Files. See
 > [Status](#status) for what is still missing.
 
 ## Documentation
@@ -139,8 +139,10 @@ background app settings.
 
 **Drive** has its own Connect button, and works on free accounts too. Once
 connected, Proton Drive appears in the sidebar of GNOME Files as **Proton
-Drive**, and opens without asking for a password. It is **read-only** for now:
-browse, open and copy, but not change. **Serve to Files** stops and starts
+Drive**, and opens without asking for a password. Browse, open, upload, make
+folders, rename, move, copy and delete, as in any folder; a file uploaded over
+another becomes a new version of it, and what is deleted goes to Drive's
+trash, from where Proton's apps can restore it. **Serve to Files** stops and starts
 serving Drive, the way the bridge's own switch does for calendar and contacts;
 **Drive settings** turns the sidebar entry off and on. Under the hood carbonate
 runs Proton's own Drive SDK, which takes care of Drive's end-to-end encryption;
@@ -220,7 +222,8 @@ Done:
 - [x] Calendars: create, rename and recolour from a client
 - [x] Contacts: decrypt, split, create, update, delete
 - [x] Serve both over CalDAV and CardDAV, with `getctag` and `sync-collection`
-- [x] Proton Drive in GNOME Files, read-only, through Proton's own Drive SDK
+- [x] Proton Drive in GNOME Files, through Proton's own Drive SDK: browse,
+  open, upload, new folders, rename, move, copy, delete to the trash
 
 Not done, and worth knowing before relying on carbonate:
 
@@ -228,8 +231,11 @@ Not done, and worth knowing before relying on carbonate:
   `main` rather than a version anyone has decided is ready.
 - Cold start on a large account is slow: the first fetch decrypts everything.
 - One Proton account per session file.
-- Drive is read-only: nothing can be uploaded, renamed or deleted from Files
-  yet.
+- Drive: GNOME Files offers **Delete Permanently** for any network location,
+  but what you delete goes to Drive's trash. Files cannot restore from it or
+  show earlier versions; Proton's own apps can. An app that saves by writing a temporary file and
+  renaming it over the original leaves the original in the trash, not in its
+  version history.
 - A calendar cannot be deleted from a client. Proton refuses that to the
   bridge's session (403, code 9101: insufficient scope). Delete it in the web
   app.
@@ -240,7 +246,7 @@ reasoning.
 
 ## Scope
 
-Calendar, contacts, and Proton Drive in GNOME Files — read-only, for now.
+Calendar, contacts, and Proton Drive in GNOME Files.
 
 **Mail** is already handled by the official [Proton Mail
 Bridge](https://proton.me/mail/bridge), which is supported and does the job.

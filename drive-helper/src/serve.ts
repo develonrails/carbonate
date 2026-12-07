@@ -4,7 +4,9 @@ import { chmodSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 
 import { CHUNK, type Content, end, type FileRef, type Reader } from './content.ts';
+import { limit } from './limit.ts';
 import type { Entry, Tree } from './tree.ts';
+import { copy, mkdir, move, trash, upload, WriteError, type Writes } from './write.ts';
 
 // A read from the start goes chunk by chunk — the first byte quickly, the
 // start of the file cached for the seek back a player makes — until this much
@@ -30,6 +32,7 @@ export type Deps = {
     tree: Tree;
     content: Content;
     downloads: WholeDownloads;
+    writes: Writes;
     // touch is awaited before every request: after an idle pause it brings
     // the listings up to date first.
     touch: () => Promise<void>;
@@ -231,11 +234,86 @@ function seekableUnsupported(error: unknown) {
     return error instanceof Error && error.message.includes('claimed block sizes');
 }
 
+// At most this many changes go to Proton at once; the rest wait their turn
+// here, as listings do. GNOME Files works through a copy one file at a time,
+// but several jobs at once, or another WebDAV client, need not.
+export const CHANGE_CONCURRENCY = 4;
+const changing = limit(CHANGE_CONCURRENCY);
+
+// change handles what changes Drive, each answered with 200 once Drive has
+// it, or with the status carbonate maps to WebDAV's.
+function change(deps: Deps, url: URL, req: IncomingMessage, res: ServerResponse) {
+    return changing(() => changeNow(deps, url, req, res));
+}
+
+async function changeNow(deps: Deps, url: URL, req: IncomingMessage, res: ServerResponse) {
+    const path = url.searchParams.get('path') ?? '/';
+
+    // A change carbonate gave up on — its client gone, or its time up — is
+    // not finished for nobody.
+    const gone = new AbortController();
+    res.on('close', () => {
+        if (!res.writableEnded) {
+            gone.abort();
+        }
+    });
+
+    const writeDeps = { tree: deps.tree, content: deps.content, writes: deps.writes, signal: gone.signal };
+
+    try {
+        switch (`${req.method} ${url.pathname}`) {
+            case 'PUT /write': {
+                const raw = url.searchParams.get('size');
+                const size = raw === null || raw === '-1' ? null : Number(raw);
+                if (size !== null && (!Number.isSafeInteger(size) || size < 0)) {
+                    return json(res, 400, { error: 'bad size' });
+                }
+
+                await upload(writeDeps, path, size, req);
+
+                return json(res, 200, {});
+            }
+
+            case 'POST /mkdir':
+                await mkdir(writeDeps, path);
+
+                return json(res, 200, {});
+
+            case 'POST /move':
+                await move(writeDeps, path, url.searchParams.get('to') ?? '');
+
+                return json(res, 200, {});
+
+            case 'POST /copy':
+                await copy(writeDeps, path, url.searchParams.get('to') ?? '');
+
+                return json(res, 200, {});
+
+            case 'POST /trash':
+                await trash(writeDeps, path);
+
+                return json(res, 200, {});
+        }
+    } catch (error) {
+        if (error instanceof WriteError) {
+            return json(res, error.status, { error: error.message });
+        }
+
+        throw error;
+    }
+
+    json(res, 404, { error: 'unknown request' });
+}
+
 async function handle(deps: Deps, req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? '/', 'http://helper');
     const path = url.searchParams.get('path') ?? '/';
 
     await deps.touch();
+
+    if (req.method !== 'GET') {
+        return change(deps, url, req, res);
+    }
 
     const entry = await deps.tree.resolve(path);
     if (!entry) {
@@ -295,7 +373,10 @@ async function handle(deps: Deps, req: IncomingMessage, res: ServerResponse) {
 }
 
 export function serve(deps: Deps, socket: string, onReady: () => void): Server {
-    const server = createServer((req, res) => {
+    // No time limit on a request: an upload is read at Proton's pace, and a
+    // large one takes longer than Node's default five minutes. The socket is
+    // carbonate's alone, and carbonate ends a request whose client went.
+    const server = createServer({ requestTimeout: 0 }, (req, res) => {
         handle(deps, req, res).catch((error) => {
             const url = new URL(req.url ?? '/', 'http://helper');
             deps.log(`${url.pathname}`, error);

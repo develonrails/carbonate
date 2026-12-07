@@ -1,6 +1,7 @@
 # Plan: Proton Drive as WebDAV
 
-Status: **phase 1 (read-only) built**, see "Where it stands". Written 3 December 2026.
+Status: **phase 1 (read-only) and phase 2 (writing) built**, see "Where it
+stands" and "Phase 2: writing". Written 3 December 2026.
 
 GNOME Online Accounts offers three things for a WebDAV account: calendar,
 contacts and files. carbonate serves the first two. This plan is about the
@@ -361,13 +362,78 @@ break it:
   go-keyring does the same.
 - **The SDK's `MemoryCache` grows** with what is browsed in a session.
 
-**Next: phase 2, writing**, on the test account only:
+## Phase 2: writing (7 December 2026)
 
-- PUT, for a new file and for a new revision;
-- MKCOL;
-- MOVE;
-- DELETE, to the trash, never permanently;
-- dropping `ReadOnly()` from `drive.FS`.
+Built and tested on the test account only. Every change goes through the
+SDK, so it is encrypted here and signed as Proton's own apps sign it.
+
+| WebDAV | Drive | Notes |
+|---|---|---|
+| PUT, new name | `getFileUploader` | streamed: GNOME Files → carbonate → helper → SDK, nothing held whole |
+| PUT, existing file | `getFileRevisionUploader` | a new revision; the old one stays in the file's history |
+| MKCOL | `createFolder` | |
+| MOVE | `moveNodes`, then `renameNode` | Overwrite: T sends what it replaces to the trash first |
+| COPY | `copyNodes` | done by Proton; WebDAV's own COPY would download and upload every file |
+| DELETE | `trashNodes` | never permanently; restored in Proton's apps |
+| PROPPATCH, LOCK, UNLOCK | refused, 403 | see below |
+
+Decisions, and why:
+
+- **An upload is held to its size.** The server passes `Content-Length` to
+  the file system (`drive.WithSize`), the helper hands it to the SDK as
+  `expectedSize`, and the SDK refuses an upload that does not come to it.
+  Without a length the helper aborts when the body did not arrive whole. A
+  client that hangs up mid-upload leaves nothing in Drive: the revision is
+  only committed once the last block is in.
+- **Writing is O_TRUNC only.** WebDAV opens a file with O_RDWR for a property
+  change; treated as an upload that would put an empty file over it. Anything
+  that would write without truncating is refused.
+- **PROPPATCH, LOCK and UNLOCK are refused**, Drive or not. LOCK on a name
+  that is not there creates the file, empty; a lock kept in carbonate's memory
+  protects nothing in a Drive that changes on other devices. GNOME Files uses
+  none of them.
+- **Listings follow writes at once**: the helper drops the listings a change
+  touches, and `drive.FS` its own short-lived answers, without waiting for
+  Drive's event.
+- **Media types** come from the extension, for Proton's icons and previews;
+  GNOME Files sends none.
+
+Review (7 December), one reviewer on security, one on efficiency, each
+reproducing what they found in scratch tests; all fixed, with a test each:
+
+- **MOVE and COPY trashed before checking.** WebDAV sent what Overwrite: T
+  replaces to the trash before knowing whether the move could happen: a
+  retried MOVE of a file already moved trashed the file it had moved; MOVE of
+  `/`, or onto the folder holding the source, trashed that folder. Both now go
+  through `drive.FS.Transfer`, which checks the source, both names, nesting,
+  the destination's folder and the move-and-rename order first.
+- **A broken chunked body was stored, truncated.** WebDAV ignores the read
+  error and closes the file as if whole. The server now ends the request's
+  context when the body breaks, and the upload aborts.
+- **Uploads over five minutes failed**: Node's default `requestTimeout` on the
+  helper's socket. Off; carbonate ends requests whose client went.
+- **Names that are not UTF-8** reached the helper as U+FFFD, two names as one.
+  Refused.
+- **Every write dropped the folder's listing**, so copying a hundred files into
+  a folder fetched it from Proton a hundred times. Writes now go into the
+  cached listing; Drive's own event drops it once per poll, as for any change.
+- **A cancelled upload still reached Proton**: the abort was listened for only
+  after the folder lookup. Listened for first now.
+- **Changes are limited to four at once**, as listings are; move, copy and
+  trash are aborted when carbonate gives up on them.
+
+Left for later: Drive's single-request upload for small files sits behind a
+Proton rollout flag (`DriveSmallFileUpload`); switching it on blindly could
+meet an endpoint not enabled for the account.
+
+Known limits:
+
+- An app that saves through a temporary file renamed over the original
+  (LibreOffice through the GVfs FUSE path, for one) leaves the original in
+  the trash rather than in its version history.
+- Files cannot show the trash or earlier versions; Proton's apps can. GVfs
+  offers no trash for WebDAV, so Files says **Delete Permanently** — and
+  carbonate sends it to Drive's trash all the same.
 
 ## Phases
 

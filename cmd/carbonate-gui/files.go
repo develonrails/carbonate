@@ -213,7 +213,7 @@ func (u *ui) driveSettingsPage() *adw.NavigationPage {
 
 	files := adw.NewPreferencesGroup()
 	files.SetTitle("In Files")
-	files.SetDescription("Read-only for now: open and copy files, but not change them.")
+	files.SetDescription("What you delete goes to Drive's trash, from where Proton's apps can restore it.")
 
 	show := adw.NewSwitchRow()
 	show.SetTitle("Show in the sidebar")

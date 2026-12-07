@@ -26,11 +26,21 @@ stdout, JSON lines:
     {"event": "signedOut"}                              Proton ended the session
     {"event": "fatal", "message": "..."}
 
-HTTP on the socket in `CARBONATE_DRIVE_SOCKET`, read-only for now:
+HTTP on the socket in `CARBONATE_DRIVE_SOCKET`:
 
     GET /stat?path=/a/b          {"name", "type": "file"|"folder", "size", "mtime", "mime"}
     GET /list?path=/a            {"entries": [ ...same... ]}
     GET /read?path=/a/b&offset=N the file's bytes from N to the end
+
+    PUT  /write?path=/a/b&size=N  the body becomes the file, or a new revision
+                                  of it; N is the announced size, or -1
+    POST /mkdir?path=/a/b         a new folder
+    POST /move?path=/a/b&to=/c/d  rename, move, or both
+    POST /copy?path=/a/b&to=/c/d  a copy made by Proton
+    POST /trash?path=/a/b         to Drive's trash; nothing is deleted for good
+
+Changes answer `{}` with 200, or an error with 404 (no parent, nothing there),
+409 (the name is taken) or 403 (a name or place Drive cannot take).
 
 The helper exits when stdin closes, so it never outlives carbonate.
 

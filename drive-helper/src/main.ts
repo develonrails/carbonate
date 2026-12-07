@@ -212,7 +212,7 @@ async function main() {
     await changes.start();
     setInterval(() => changes.idle(), IDLE_CHECK_MS).unref();
 
-    serve({ tree, content, downloads: sdk, touch: () => changes.touch(), log }, socket, () => emit({ event: 'ready' }));
+    serve({ tree, content, downloads: sdk, writes: sdk, touch: () => changes.touch(), log }, socket, () => emit({ event: 'ready' }));
 }
 
 main().catch((error) => {
