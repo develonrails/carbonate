@@ -1,6 +1,6 @@
 # Plan: sign in through the browser
 
-Status: **built for the window** (calendar & contacts, and connecting Drive); the CLI still signs in with a password. Written 3 December 2026.
+Status: **built**, for the window and for `carbonate auth` (which issue #35 — human verification asked for again after the CAPTCHA — made the obvious next step). Written 3 December 2026.
 The evidence is in [FILES-PLAN.md](FILES-PLAN.md), spike question 1.
 
 ## Test results (3 December 2026)

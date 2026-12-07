@@ -52,11 +52,14 @@ flatpak info --user io.github.develonrails.Carbonate | grep Origin
 
 ## Keep the bridge password
 
-`carbonate auth` generates a new bridge password every time, and every client
-configured with the old one stops working. After the first login, use:
+Once anything is connected, `carbonate auth` keeps the bridge password it
+was stored under — it asks for it, or reads `CARBONATE_BRIDGE_PASSWORD` — so
+clients configured with it keep working, and calendar and Drive stay under
+the same one. To start over with a new one, which every configured client
+will then have to be given:
 
 ```sh
-carbonate auth <username> -keep-bridge-password
+carbonate auth -new-bridge-password
 ```
 
 ## One process at a time
@@ -83,63 +86,21 @@ ones, so requests eventually fail for reasons that look unrelated;
 `-revoke-stale` ends carbonate's own earlier sessions and leaves other clients
 alone.
 
-## If Proton asks for human verification
+## Signing in
 
-Proton sometimes wants proof that a person is present. For a CAPTCHA, carbonate
-prints a link. Open it and solve the puzzle. Once the page says verification is
-complete, return to the terminal and press Enter. There is no token to copy and
-the page does not email or display a code.
+`carbonate auth` and the window's **Connect** sign in the way Proton's own
+desktop apps do: on Proton's page, in the browser. Whatever the account asks
+for — a second factor, a security key, human verification, a separate
+mailbox password — is answered there, and carbonate never sees the Proton
+password. Proton then hands carbonate a session of its own.
 
-```
-Proton wants human verification (captcha). Open this link and complete the puzzle:
-  https://verify.proton.me/?methods=captcha&token=CHALLENGE_TOKEN
+The terminal prints the address and tries to open it. It is good for ten
+minutes and for one sign-in, and works from any computer: open it on a
+phone or another desktop if this one has no browser.
 
-No verification code is needed.
-
-Press Enter once the page says verification is complete:
-```
-
-The link is printed rather than opened, since carbonate often runs without a
-desktop. With `--password-stdin`, a newline confirms completion; end-of-file
-does not. The puzzle still needs to be solved in a browser before sending that
-confirmation. Other verification methods continue to ask for a token.
-
-The window does the same in a dialog: **Open the verification page** takes you
-to the puzzle, and **Continue** carries on with the sign-in once the page says
-verification is complete. Right-click the button to copy the link instead, for
-a browser somewhere else. If you typed a two-factor code before signing in,
-the window asks for a fresh one afterwards. Codes last thirty seconds, and the
-first one has usually expired by the time the puzzle is solved.
-
-The token is the same one in the link: Proton's standalone page submits the
-solved proof against it, and carbonate sends it when retrying sign-in. The
-`embed` parameter must be absent. Even `embed=false` selects embedded mode
-because Proton treats the value as a nonempty string, preventing the standalone
-proof submission.
-
-## Two-password accounts
-
-Proton accounts can keep two passwords apart:
-
-| | |
-|---|---|
-| Login password | proves to Proton that you are you |
-| Mailbox password | decrypts your data, and never leaves your machine |
-
-Most accounts use one password for both, and you will never notice. If yours
-separates them, Proton's server holds nothing that can open your data: someone
-with your login password could sign in and still read nothing.
-
-carbonate asks for the second password only when the account actually uses one:
-
-```sh
-carbonate auth you@proton.me            # prompts for the mailbox password
-printf 'login\nmailbox\n' | carbonate auth you@proton.me --password-stdin
-```
-
-Unattended login reads the answers as successive lines, in the order they are
-asked. The window has a field for it; leaving it empty falls back to the login
-password.
+Calendar and contacts need a paid Proton Mail plan: Proton refuses the
+sign-in for apps like this one otherwise, after the page says it succeeded.
+Drive (`carbonate auth -drive`) works on any plan.
 
 ## Environment
 

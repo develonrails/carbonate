@@ -132,15 +132,18 @@ entry off and on. Under the hood carbonate runs Proton's own Drive SDK, which
 takes care of Drive's end-to-end encryption; see
 [docs/FILES-PLAN.md](docs/FILES-PLAN.md).
 
-The same thing from a terminal, which still signs in with your password:
+The same thing from a terminal, which signs in through the browser too — it
+prints the address, so it can be opened on another computer as well:
 
 ```sh
-carbonate auth <username>   # log in to Proton, store an encrypted session
+carbonate auth              # calendar and contacts
+carbonate auth -drive       # Proton Drive
 carbonate serve             # serve CalDAV and CardDAV on 127.0.0.1:8080
 ```
 
-`auth` prints a randomly generated **bridge password** once. It encrypts the
-session file, and your DAV clients will use it as their password.
+The first `auth` prints a randomly generated **bridge password** once. It
+encrypts the stored sessions, and your apps will use it as their password.
+Later ones keep it.
 
 Then point a client at:
 
@@ -156,7 +159,7 @@ including the details that are easy to get wrong.
 ## Commands
 
 ```sh
-carbonate auth <username>   # log in to Proton, store an encrypted session
+carbonate auth              # sign in through the browser; -drive for Proton Drive
 carbonate calendars         # list calendars; --events to show them, --ics for raw iCalendar
 carbonate event put         # create or replace an event from iCalendar on stdin
 carbonate event delete      # delete an event by its iCalendar UID
@@ -195,7 +198,7 @@ Done:
 
 - [x] SRP login, TOTP, two-password mode, anonymous session handshake
 - [x] Encrypted session at rest, with rotated refresh tokens persisted
-- [x] Unattended login via `--password-stdin`
+- [x] Sign-in through Proton's own page in the browser, window and terminal alike
 - [x] Calendar: decrypt, reassemble, create, update, delete
 - [x] Attendees: tokens, encrypted attendee part, RSVP status
 - [x] Invitations mailed to guests over Proton's own iTIP path

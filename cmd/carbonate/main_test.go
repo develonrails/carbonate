@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/develonrails/carbonate/internal/session"
 )
 
 func TestRunVersion(t *testing.T) {
@@ -75,15 +79,29 @@ func TestSubcommandHelpIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestAuthRequiresUsername(t *testing.T) {
-	err := run(context.Background(), []string{"auth"}, &bytes.Buffer{})
+func TestAuthTakesNoMoreThanAnOptionalAddress(t *testing.T) {
+	err := run(context.Background(), []string{"auth", "a@proton.me", "b@proton.me"}, &bytes.Buffer{})
 
-	if err == nil {
-		t.Fatal("auth without a username succeeded")
+	if err == nil || !strings.Contains(err.Error(), "browser") {
+		t.Fatalf("err = %v, want one saying signing in happens in the browser", err)
+	}
+}
+
+// A kept bridge password that does not open what is stored is refused before
+// anything is signed in with it.
+func TestAuthRefusesAWrongKeptBridgePassword(t *testing.T) {
+	dir := t.TempDir()
+	sessionPath := filepath.Join(dir, "auth.json")
+
+	if err := session.Save(sessionPath, "the-right-one", &session.Session{UID: "u", RefreshToken: "r"}); err != nil {
+		t.Fatal(err)
 	}
 
-	if !strings.Contains(err.Error(), "username") {
-		t.Errorf("error %q does not mention the missing username", err)
+	t.Setenv("CARBONATE_BRIDGE_PASSWORD", "a-wrong-one")
+
+	err := run(context.Background(), []string{"auth", "-session", sessionPath}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "does not open") {
+		t.Fatalf("err = %v, want the wrong bridge password refused", err)
 	}
 }
 
@@ -125,4 +143,22 @@ func TestBridgePasswordForAuthGeneratesByDefault(t *testing.T) {
 	if len(got) < 16 {
 		t.Errorf("generated password %q is too short to be a credential", got)
 	}
+}
+
+// TestMain keeps every test here away from Proton and from the user's own
+// configuration: commands that sign in would otherwise start a real sign-in
+// and wait for a browser, and resolve the real session path.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "carbonate-cli-test-")
+	if err != nil {
+		panic(err)
+	}
+
+	os.Setenv("XDG_CONFIG_HOME", dir)
+	os.Setenv("CARBONATE_API_URL", "http://127.0.0.1:1")
+	os.Setenv("CARBONATE_ACCOUNT_URL", "http://127.0.0.1:1")
+
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }
