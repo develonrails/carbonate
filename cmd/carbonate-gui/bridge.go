@@ -141,6 +141,10 @@ func (b *bridge) clientAccount() string {
 // The first connection also makes the bridge password, which every later one
 // shares: a calendar app is given one password, whichever services are on.
 // fresh reports that it was just made, so the window can show and remember it.
+//
+// A bridge password stays once made, also when everything is disconnected
+// and the window is closed: the apps given it keep working the moment a
+// service is connected again. Only starting over makes a new one.
 func (b *bridge) connectService(ctx context.Context, service proton.Service, onURL func(string)) (fresh bool, err error) {
 	if b.path == "" {
 		return false, errors.New("no configuration directory to store the session in")
@@ -161,6 +165,15 @@ func (b *bridge) connectService(ctx context.Context, service proton.Service, onU
 	b.mu.Lock()
 	password := b.password
 	b.mu.Unlock()
+
+	// Nothing open: the window started with nothing connected, so the
+	// keyring was never asked. A password it still holds from before is the
+	// one the apps have.
+	if password == "" {
+		if remembered, found, err := session.Recall(b.path); err == nil && found {
+			password = remembered
+		}
+	}
 
 	if password == "" {
 		if password, err = session.NewBridgePassword(); err != nil {
@@ -277,9 +290,11 @@ func (b *bridge) checkDrive(ctx context.Context) error {
 	return nil
 }
 
-// disconnect signs a service out at Proton and forgets it here. With
-// nothing left, the bridge password goes too: the next connection starts
-// afresh, and no app is still holding a password for a session that exists.
+// disconnect signs a service out at Proton and forgets it here. The bridge
+// password stays, in memory and in the keyring, even with nothing left: it
+// opens nothing until a service is connected again, and then every app that
+// was given it works again without being told anything new. A fresh one
+// meant re-entering it everywhere for what was meant as a pause.
 func (b *bridge) disconnect(ctx context.Context, service proton.Service) error {
 	if service == proton.CalendarContacts {
 		b.stop()
@@ -312,14 +327,6 @@ func (b *bridge) disconnect(ctx context.Context, service proton.Service) error {
 
 	if err := os.Remove(b.pathFor(service)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
-	}
-
-	if !b.has(proton.CalendarContacts) && !b.has(proton.Drive) {
-		_ = session.Forget(b.path)
-
-		b.mu.Lock()
-		b.password = ""
-		b.mu.Unlock()
 	}
 
 	return nil

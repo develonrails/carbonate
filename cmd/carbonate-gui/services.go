@@ -300,7 +300,7 @@ func (s *serviceRow) menu() *gtk.MenuButton {
 func (s *serviceRow) confirmDisconnect() {
 	body := "Proton Drive will no longer appear in Files. You can connect it again at any time."
 	if s.service == proton.CalendarContacts {
-		body = "Carbonate stops serving, and your calendar and contacts apps stop syncing until you connect again."
+		body = "Carbonate stops serving, and your calendar and contacts apps stop syncing until you connect again. The bridge password stays the same, so they need no changes then."
 	}
 
 	dialog := adw.NewAlertDialog("Disconnect "+s.title()+"?", body+"\n\nThis also signs Carbonate out of this service at Proton.")
