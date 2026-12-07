@@ -53,6 +53,9 @@ type bridge struct {
 	// helper still on its way out.
 	driveStarted chan struct{}
 
+	// stopping is closed when the stop under way has finished.
+	stopping chan struct{}
+
 	// sessionWrite keeps the helper's token rotations to one write at a time.
 	sessionWrite sync.Mutex
 
@@ -642,7 +645,28 @@ func (b *bridge) driveProblem(message string) {
 	}
 }
 
+// A stop while another is under way waits for that one, so that Quit, say,
+// does not exit while the helper is still handing over its last token.
 func (b *bridge) stop() {
+	b.mu.Lock()
+	if stopping := b.stopping; stopping != nil {
+		b.mu.Unlock()
+		<-stopping
+
+		return
+	}
+
+	stopping := make(chan struct{})
+	b.stopping = stopping
+	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		b.stopping = nil
+		b.mu.Unlock()
+		close(stopping)
+	}()
+
 	b.stopDrive()
 
 	b.mu.Lock()

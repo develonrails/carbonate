@@ -140,6 +140,14 @@ func cmdAuth(ctx context.Context, args []string, out io.Writer) error {
 	connected := exists(sessionPath) || exists(session.DrivePath(sessionPath))
 	keep := (connected || *keepBridgePassword) && !*newBridgePassword
 
+	// Starting over, the old password is still wanted once: to sign the old
+	// sessions out at Proton rather than leave them in the account's list.
+	// Without it they are left for Proton to expire.
+	var oldPassword string
+	if *newBridgePassword && connected {
+		oldPassword = currentBridgePassword(sessionPath)
+	}
+
 	bridgePassword, reused, err := bridgePasswordForAuth(keep)
 	if err != nil {
 		return err
@@ -190,20 +198,32 @@ Waiting for you to sign in… (Ctrl-C to give up)
 
 	// Retire the session being replaced. Proton allows only so many, and an
 	// abandoned one eventually costs a later session its scope.
-	retireOldSession(ctx, target, bridgePassword, out)
-
+	retire := bridgePassword
 	if *newBridgePassword {
-		// The other connection is stored under the old password, which no
-		// longer opens anything.
-		for _, other := range []string{sessionPath, session.DrivePath(sessionPath)} {
-			if other != target {
-				_ = os.Remove(other)
-			}
-		}
+		retire = oldPassword
 	}
 
+	retireOldSession(ctx, target, retire, out)
+
+	// Saved before anything else goes, so that a failure here loses nothing.
 	if err := session.Save(target, bridgePassword, sess); err != nil {
 		return err
+	}
+
+	if *newBridgePassword {
+		// The other connection is stored under the old password, which opens
+		// nothing any more: signed out, if that password was given, and
+		// forgotten. So is the password the window remembered.
+		for _, other := range []string{sessionPath, session.DrivePath(sessionPath)} {
+			if other == target {
+				continue
+			}
+
+			retireOldSession(ctx, other, oldPassword, out)
+			_ = os.Remove(other)
+		}
+
+		_ = session.Forget(sessionPath)
 	}
 
 	what := "Calendar and contacts"
@@ -254,6 +274,28 @@ unless serve is given a different -addr.
 `, defaultAddr, defaultAddr)
 
 	return nil
+}
+
+// currentBridgePassword asks for the password everything is stored under
+// now, for signing it out when starting over. CARBONATE_BRIDGE_PASSWORD
+// answers for it; at a terminal, an empty answer skips it. One that opens
+// nothing is no use, and is dropped.
+func currentBridgePassword(sessionPath string) string {
+	password := os.Getenv("CARBONATE_BRIDGE_PASSWORD")
+	if password == "" {
+		buf, err := terminalPrompter{}.Password("Current bridge password, to sign out the old connections (Enter to skip): ")
+		if err != nil {
+			return ""
+		}
+
+		password = string(buf)
+	}
+
+	if password == "" || checkBridgePassword(sessionPath, password) != nil {
+		return ""
+	}
+
+	return password
 }
 
 func exists(path string) bool {

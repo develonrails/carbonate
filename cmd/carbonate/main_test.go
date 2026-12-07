@@ -162,3 +162,24 @@ func TestMain(m *testing.M) {
 	os.RemoveAll(dir)
 	os.Exit(code)
 }
+
+// Starting over asks for the old password only to sign the old sessions out;
+// one that opens nothing is dropped, not used.
+func TestCurrentBridgePasswordDropsOneThatOpensNothing(t *testing.T) {
+	dir := t.TempDir()
+	sessionPath := filepath.Join(dir, "auth.json")
+
+	if err := session.Save(sessionPath, "the-right-one", &session.Session{UID: "u", RefreshToken: "r"}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("CARBONATE_BRIDGE_PASSWORD", "a-wrong-one")
+	if got := currentBridgePassword(sessionPath); got != "" {
+		t.Errorf("a wrong password was kept: %q", got)
+	}
+
+	t.Setenv("CARBONATE_BRIDGE_PASSWORD", "the-right-one")
+	if got := currentBridgePassword(sessionPath); got != "the-right-one" {
+		t.Errorf("the right password was dropped: %q", got)
+	}
+}

@@ -88,7 +88,12 @@ func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
 		uri, err := placeDrive(on, previous, user, addr, password)
 
 		glib.IdleAdd(func() {
-			u.prefs.ShowInFiles, u.prefs.FilesBookmark = uri != "", uri
+			// What the person asked for, and what is left in place, are
+			// kept apart. Off stays off even when the keyring would not let
+			// go of the password; the bookmark record stays, so the next
+			// start finishes the removal instead of putting it back.
+			u.prefs.ShowInFiles = on && uri != ""
+			u.prefs.FilesBookmark = uri
 			_ = u.prefs.save()
 
 			if done != nil {

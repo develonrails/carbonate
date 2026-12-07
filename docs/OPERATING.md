@@ -98,6 +98,11 @@ The terminal prints the address and tries to open it. It is good for ten
 minutes and for one sign-in, and works from any computer: open it on a
 phone or another desktop if this one has no browser.
 
+There is no unattended sign-in any more: `--password-stdin` went with the
+password. Signing in once is enough — carbonate refreshes the session by
+itself from then on — and `CARBONATE_BRIDGE_PASSWORD` still lets `serve`
+and the other commands run unattended.
+
 Calendar and contacts need a paid Proton Mail plan: Proton refuses the
 sign-in for apps like this one otherwise, after the page says it succeeded.
 Drive (`carbonate auth -drive`) works on any plan.

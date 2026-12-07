@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	api "github.com/ProtonMail/go-proton-api"
@@ -53,17 +54,26 @@ const (
 // for third-party Drive clients ask for exactly this shape.
 var DriveAppVersion = "external-drive-carbonate@0.1.0-alpha"
 
-// appVersion is what a new session for this service is created as. The
-// override applies to both services: it is set to try a different client
-// version, and whatever a session is created as it then keeps — see
-// VersionFor.
+// appVersion is what a new session for this service is created as, and then
+// keeps — see VersionFor.
+//
+// CARBONATE_APP_VERSION is for the calendar session, the one whose version
+// Proton has been known to stop accepting. A Drive session keeps the name
+// Proton's guidelines give third-party Drive clients, whatever that variable
+// says: an override meant for the calendar must not have Drive pose as
+// another client. CARBONATE_DRIVE_APP_VERSION changes it, for a new version
+// of carbonate's own, and only in that shape.
 func (s Service) appVersion() string {
-	if v := versionOverride(); v != "" {
-		return v
+	if s == Drive {
+		if v := os.Getenv("CARBONATE_DRIVE_APP_VERSION"); strings.HasPrefix(v, "external-drive-") {
+			return v
+		}
+
+		return DriveAppVersion
 	}
 
-	if s == Drive {
-		return DriveAppVersion
+	if v := versionOverride(); v != "" {
+		return v
 	}
 
 	return defaultAppVersion

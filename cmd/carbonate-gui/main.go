@@ -725,8 +725,12 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 
 				// The address, the account or the bridge password may have
 				// changed since the bookmark was made; it follows them.
-				if u.prefs.ShowInFiles && u.bridge.driveAccount() != "" {
+				switch {
+				case u.prefs.ShowInFiles && u.bridge.driveAccount() != "":
 					u.applyShowInFiles(true, false, nil)
+				case !u.prefs.ShowInFiles && u.prefs.FilesBookmark != "":
+					// Switched off, but not all of it went last time.
+					u.applyShowInFiles(false, false, nil)
 				}
 				address.SetSensitive(false)
 				u.watch.SetSensitive(false)
@@ -745,8 +749,18 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 		go func() {
 			u.bridge.stop()
 
+			// Whatever happened meanwhile — the window stays responsive while
+			// this runs, and a disconnect or a connect can start serving
+			// again — the switch says what is true now.
 			glib.IdleAdd(func() {
 				power.SetSensitive(true)
+
+				if u.bridge.running() {
+					setPower(true, "Running on "+u.prefs.listenOn())
+
+					return
+				}
+
 				setPower(false, "Stopped")
 				address.SetSensitive(true)
 				u.watch.SetSensitive(true)

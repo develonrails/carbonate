@@ -232,8 +232,8 @@ func TestVersionForSession(t *testing.T) {
 }
 
 // TestOverrideAppliesWhenASessionIsCreated pins the other half: the override
-// is for the session being made, and a Drive session made under it keeps it,
-// so every later use agrees with the first.
+// is for the calendar session being made, which keeps it, so every later use
+// agrees with the first. A Drive session keeps its third-party name.
 func TestOverrideAppliesWhenASessionIsCreated(t *testing.T) {
 	t.Setenv("CARBONATE_APP_VERSION", "")
 
@@ -247,14 +247,28 @@ func TestOverrideAppliesWhenASessionIsCreated(t *testing.T) {
 
 	t.Setenv("CARBONATE_APP_VERSION", "debug@1.0.0")
 
-	for _, service := range []Service{Drive, CalendarContacts} {
-		created := service.appVersion()
-		if created != "debug@1.0.0" {
-			t.Errorf("%v created as %q, want the override", service, created)
-		}
+	created := CalendarContacts.appVersion()
+	if created != "debug@1.0.0" {
+		t.Errorf("calendar created as %q, want the override", created)
+	}
 
-		if got := VersionFor(created); got != created {
-			t.Errorf("%v resumed as %q, want %q", service, got, created)
-		}
+	if got := VersionFor(created); got != created {
+		t.Errorf("calendar resumed as %q, want %q", got, created)
+	}
+
+	// An override meant for the calendar must not have Drive pose as
+	// another client.
+	if got := Drive.appVersion(); got != DriveAppVersion {
+		t.Errorf("Drive created as %q under the calendar override, want %q", got, DriveAppVersion)
+	}
+
+	t.Setenv("CARBONATE_DRIVE_APP_VERSION", "linux-mail@1.0.0")
+	if got := Drive.appVersion(); got != DriveAppVersion {
+		t.Errorf("Drive took %q, which is not a third-party Drive name", got)
+	}
+
+	t.Setenv("CARBONATE_DRIVE_APP_VERSION", "external-drive-carbonate@0.2.0-beta")
+	if got := Drive.appVersion(); got != "external-drive-carbonate@0.2.0-beta" {
+		t.Errorf("Drive: %q", got)
 	}
 }
