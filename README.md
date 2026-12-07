@@ -13,10 +13,7 @@ Proton, and puts Proton Drive in the sidebar of GNOME Files. Everything is
 decrypted on your own machine; you sign in on Proton's own website.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
-    <img src="docs/screenshots/main-light.png" width="666" alt="Carbonate's window: Calendar &amp; Contacts and Drive, each with a Connect button">
-  </picture>
+  <img src="docs/screenshots/main-light-dark.png" alt="Carbonate's window, the left half in the light style and the right half in the dark style: Calendar &amp; Contacts and Drive, each with a Connect button">
 </p>
 
 > [!WARNING]
