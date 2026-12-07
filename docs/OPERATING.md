@@ -52,6 +52,11 @@ flatpak info --user io.github.develonrails.Carbonate | grep Origin
 
 ## Keep the bridge password
 
+The window keeps the bridge password once it has made one — also when you
+disconnect everything, and across restarts — so the apps you gave it work
+again as soon as you connect again. Only **Start over**, on the page that
+asks for the bridge password, makes a new one.
+
 Once anything is connected, `carbonate auth` keeps the bridge password it
 was stored under — it asks for it, or reads `CARBONATE_BRIDGE_PASSWORD` — so
 clients configured with it keep working, and calendar and Drive stay under
