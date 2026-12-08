@@ -138,8 +138,10 @@ background app settings.
 > working.
 
 **Drive** has its own Connect button, and works on free accounts too. Once
-connected, Proton Drive appears in the sidebar of GNOME Files as **Proton
-Drive**, and opens without asking for a password. Browse, open, upload, make
+connected, **Proton Drive** appears in the cloud section of GNOME Files'
+sidebar, and opens without asking for a password. A sync icon there shows
+changes on their way to Proton, a warning icon a problem, and its tooltip says
+which; right-click it to open Drive on the web or stop serving it. Browse, open, upload, make
 folders, rename, move, copy and delete, as in any folder; a file uploaded over
 another becomes a new version of it, and what is deleted goes to Drive's
 trash, from where Proton's apps can restore it. **Serve to Files** stops and starts

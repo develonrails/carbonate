@@ -83,7 +83,10 @@ func placeDrive(on bool, previous, user, addr, password string) (string, error) 
 // done, if given, hears whether the wish stands afterwards — which, after a
 // failure, is not what was asked for.
 func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
-	place := on && !u.prefs.FilesOff
+	// With the cloud entry in Files' sidebar (sidebar.go), the bookmark
+	// would show Drive twice; it is only the fallback for when the entry
+	// cannot be offered.
+	place := on && !u.prefs.FilesOff && u.sidebar == nil
 	previous := u.prefs.FilesBookmark
 	user, addr, password := server.FilesUser, u.prefs.listenOn(), ""
 	if bridgePassword := u.bridge.currentPassword(); bridgePassword != "" && u.bridge.driveAccount() != "" {
@@ -234,7 +237,11 @@ func (u *ui) driveSettingsPage() *adw.NavigationPage {
 
 	show := adw.NewSwitchRow()
 	show.SetTitle("Show in the sidebar")
-	show.SetSubtitle("As " + places.Label + " while Drive is served, opened without asking for a password")
+	if u.sidebar != nil {
+		show.SetSubtitle("In the cloud section, with what Drive is doing, while Drive is served")
+	} else {
+		show.SetSubtitle("As " + places.Label + " while Drive is served, opened without asking for a password")
+	}
 	show.SetActive(u.prefs.ShowInFiles)
 	files.Add(show)
 

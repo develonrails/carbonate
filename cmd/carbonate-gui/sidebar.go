@@ -6,9 +6,11 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gio/v2"
+	glibv2 "github.com/diamondburned/gotk4/pkg/glib/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/godbus/dbus/v5"
 
@@ -32,15 +34,31 @@ type sidebar struct {
 	u   *ui
 	exp *cloudprovider.Exporter
 
+	// monitor is kept, or its signal would go with it.
+	monitor *gio.VolumeMonitor
+
 	// uri is what is mounted, or being mounted; path its FUSE path once it
 	// is.
 	uri      string
 	path     string
 	mounting bool
 
+	// unmounting counts unmounts carbonate asked for and GVfs has not yet
+	// confirmed: the mount going is then not taken for something to put
+	// back, and quitting waits for them.
+	unmounting int
+
 	// problem is the last thing Drive said went wrong, until it serves again.
 	problem string
+
+	// busy is whether changes to Drive are under way, and has been for long
+	// enough to be worth an icon.
+	busy, showBusy bool
 }
+
+// busyAfter is how long changes have to take before the entry says so: a
+// rename is over before an icon could be seen, and would only flicker.
+const busyAfter = 600 * time.Millisecond
 
 // cloudProviderBus is the bus name and object path the .desktop file names
 // under [org.freedesktop.CloudProviders]. A Flatpak may own names under its
@@ -91,7 +109,53 @@ func (u *ui) startSidebar() {
 
 	s.exp = exp
 	u.sidebar = s
+
+	u.bridge.setOnDriveBusy(func(busy bool) {
+		glib.IdleAdd(func() { s.setBusy(busy) })
+	})
+
+	// Someone unmounting Drive — from Other Locations, say — would leave the
+	// entry opening a folder that is not there: it is mounted again.
+	monitor := gio.VolumeMonitorGet()
+	monitor.ConnectMountRemoved(func(mount gio.Mounter) {
+		root := mount.Root()
+		if root == nil || s.unmounting > 0 || s.uri == "" || root.URI() != s.uri {
+			return
+		}
+
+		s.path = ""
+		s.update()
+	})
+	s.monitor = monitor
+
+	// Quitting — or closing the window, when nothing keeps carbonate in the
+	// background — must not leave a mount behind pointing at a server that
+	// is gone.
+	u.app.ConnectShutdown(s.close)
+
 	s.update()
+}
+
+// setBusy shows changes under way once they have taken a moment, and their
+// end at once.
+func (s *sidebar) setBusy(busy bool) {
+	s.busy = busy
+
+	if !busy {
+		s.showBusy = false
+		s.update()
+
+		return
+	}
+
+	glib.TimeoutAdd(uint(busyAfter.Milliseconds()), func() bool {
+		if s.busy && !s.showBusy {
+			s.showBusy = true
+			s.update()
+		}
+
+		return false
+	})
 }
 
 // wanted is whether Drive should be in the sidebar now: asked for, connected,
@@ -139,6 +203,8 @@ func (s *sidebar) update() {
 	switch {
 	case s.problem != "":
 		account.Status, account.Details = cloudprovider.Error, s.problem
+	case state.serving && s.showBusy:
+		account.Status, account.Details = cloudprovider.Syncing, "Saving changes to Proton Drive…"
 	case state.serving:
 		account.Status, account.Details = cloudprovider.Idle, "Up to date"
 	default:
@@ -183,10 +249,18 @@ func (s *sidebar) mount() {
 	})
 }
 
-// unmount lets go of what carbonate mounted.
-func (s *sidebar) unmount() {
+// unmount lets go of what carbonate mounted. done, if given, runs once it is
+// gone, or could not be taken away.
+func (s *sidebar) unmount(done ...func()) {
+	finish := func() {
+		for _, f := range done {
+			f()
+		}
+	}
+
 	if s.uri == "" || s.path == "" {
 		s.path = ""
+		finish()
 
 		return
 	}
@@ -194,9 +268,37 @@ func (s *sidebar) unmount() {
 	file := gio.NewFileForURI(s.uri)
 	s.path = ""
 
-	if mount, err := file.FindEnclosingMount(context.Background()); err == nil {
-		mount.UnmountWithOperation(context.Background(), gio.MountUnmountNone, nil, nil)
+	mount, err := file.FindEnclosingMount(context.Background())
+	if err != nil {
+		finish()
+
+		return
 	}
+
+	s.unmounting++
+	mount.UnmountWithOperation(context.Background(), gio.MountUnmountNone, nil, func(res gio.AsyncResulter) {
+		_ = mount.UnmountWithOperationFinish(res)
+		s.unmounting--
+		finish()
+	})
+}
+
+// close takes the entry off the bus and the mount away, waiting — briefly —
+// for GVfs to confirm, since the process ends right after. That includes an
+// unmount already under way: stopping the bridge on the way out starts one,
+// and leaving before GVfs has done it leaves the mount behind.
+func (s *sidebar) close() {
+	s.exp.Set(cloudprovider.Account{Status: cloudprovider.Invalid})
+	s.unmount()
+
+	ctx := glibv2.MainContextDefault()
+	for deadline := time.Now().Add(3 * time.Second); s.unmounting > 0 && time.Now().Before(deadline); {
+		if !ctx.Iteration(false) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	_ = s.exp.Close()
 }
 
 // driveProblem shows what went wrong with Drive on the entry too.

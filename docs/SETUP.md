@@ -40,9 +40,10 @@ which reads like carbonate is not there at all.
 **Switch Files off, and let Carbonate add Proton Drive.** carbonate serves
 Proton Drive from the root of the address, so an account with Files on does
 mount it — but GNOME names that place after the account, and it shows up as
-`you@proton.me`. Carbonate adds a bookmark called **Proton Drive** instead,
-with the bridge password stored where Files finds it (**Drive settings → Show
-in the sidebar**, on by default once Drive is connected). Turn Files off in
+`you@proton.me`. Carbonate puts **Proton Drive** in the cloud section of the
+sidebar instead, with its status, mounted with a password stored where Files
+finds it (**Drive settings → Show in the sidebar**, on by default once Drive
+is connected; a plain bookmark where a file manager has no cloud section). Turn Files off in
 the account, so that Drive is in the sidebar once, under its own name. Files
 on works too, if you would rather have it there.
 
