@@ -75,9 +75,15 @@ func placeDrive(on bool, previous, user, addr, password string) (string, error) 
 // to be unlocked first — and records the result once it is done. Called on
 // GTK's thread, which alone touches the preferences.
 //
-// done, if given, hears whether Drive is in the sidebar afterwards — which,
-// after a failure, is not what was asked for.
+// on is whether the person wants Drive in the sidebar. The bookmark is only
+// there while Drive is also served: with Serve to Files off it would open an
+// empty folder, so it is taken out, and put back when Drive is served again —
+// the wish itself is kept either way.
+//
+// done, if given, hears whether the wish stands afterwards — which, after a
+// failure, is not what was asked for.
 func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
+	place := on && !u.prefs.FilesOff
 	previous := u.prefs.FilesBookmark
 	user, addr, password := server.FilesUser, u.prefs.listenOn(), ""
 	if bridgePassword := u.bridge.currentPassword(); bridgePassword != "" && u.bridge.driveAccount() != "" {
@@ -85,14 +91,14 @@ func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
 	}
 
 	go func() {
-		uri, err := placeDrive(on, previous, user, addr, password)
+		uri, err := placeDrive(place, previous, user, addr, password)
 
 		glib.IdleAdd(func() {
 			// What the person asked for, and what is left in place, are
 			// kept apart. Off stays off even when the keyring would not let
 			// go of the password; the bookmark record stays, so the next
 			// start finishes the removal instead of putting it back.
-			u.prefs.ShowInFiles = on && uri != ""
+			u.prefs.ShowInFiles = on && (uri != "" || !place)
 			u.prefs.FilesBookmark = uri
 			_ = u.prefs.save()
 
@@ -106,7 +112,7 @@ func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
 				return
 			}
 
-			if on && announce {
+			if place && announce {
 				u.say(places.Label + " is in the sidebar of Files.")
 			}
 		})
@@ -168,6 +174,12 @@ func (u *ui) driveGroup() *adw.PreferencesGroup {
 		u.prefs.FilesOff = !on
 		_ = u.prefs.save()
 
+		// The bookmark follows: out while Drive is not served, back when
+		// it is, if it is wanted at all.
+		if u.prefs.ShowInFiles || u.prefs.FilesBookmark != "" {
+			u.applyShowInFiles(u.prefs.ShowInFiles, false, nil)
+		}
+
 		serve.SetSensitive(false)
 		if on {
 			serve.SetSubtitle("Starting…")
@@ -217,7 +229,7 @@ func (u *ui) driveSettingsPage() *adw.NavigationPage {
 
 	show := adw.NewSwitchRow()
 	show.SetTitle("Show in the sidebar")
-	show.SetSubtitle("As " + places.Label + ", opened without asking for a password")
+	show.SetSubtitle("As " + places.Label + " while Drive is served, opened without asking for a password")
 	show.SetActive(u.prefs.ShowInFiles)
 	files.Add(show)
 

@@ -91,7 +91,7 @@ func TestLoggingWithoutAWriterIsTheStoreItself(t *testing.T) {
 // A Proton ID is about ninety characters of base64, which would leave no room
 // on the line for what happened to it.
 func TestShortenedIDsStayIdentifiable(t *testing.T) {
-	id := "7WcS1DSkFTERiPA3YO1zL3QmyCDvTQBjZwfINezH775Xxq2XManNs8xTpJTiNwCTTMZPWmhWGohMKWJUxxt3cw=="
+	id := "9jYg7SjjPvttfbfMLZuPjII4OoaQmzBinnpy3MPNZEPFqzi0OZUrNsPqPdQ1Og7YN8gKkgboxhQGTa3VyR208O=="
 
 	got := short(id)
 

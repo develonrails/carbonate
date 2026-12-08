@@ -24,6 +24,7 @@ import type { SessionCredentials, SessionInfo } from './account/sessionCredentia
 import { Srp } from './account/srp';
 import { Changes } from './changes.ts';
 import { Content } from './content.ts';
+import { ProtonFlags, type Toggle } from './flags.ts';
 import { serve } from './serve.ts';
 import { Tree } from './tree.ts';
 
@@ -132,8 +133,23 @@ function connect(session: Session) {
             throwHttpErrors: false,
         });
 
+    // Proton's flag service, the one its own apps ask.
+    const flags = new ProtonFlags(async () => {
+        const response = await apiClient.authenticatedRequest(`https://${API_HOST}/feature/v2/frontend`, {
+            throwHttpErrors: false,
+        });
+        if (!response.ok) {
+            throw new Error(`status ${response.status}`);
+        }
+
+        const body = (await response.json()) as { toggles?: Toggle[] };
+
+        return Array.isArray(body.toggles) ? body.toggles : [];
+    }, log);
+
     return new ProtonDriveClient({
         config: { baseUrl: API_HOST, clientUid: randomUUID() },
+        featureFlagProvider: flags,
         httpClient: { fetchJson: request, fetchBlob: request },
         entitiesCache: (state.entitiesCache = new MemoryCache()),
         cryptoCache: new MemoryCache(),

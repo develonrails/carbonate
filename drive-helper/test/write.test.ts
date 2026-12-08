@@ -463,3 +463,35 @@ test('moves, copies and trashes show at once in both listings', async () => {
 
     server.close();
 });
+
+test("Proton's flags: asked once an hour, off when unanswered, never assumed on", async () => {
+    const { ProtonFlags, FLAGS_MAX_AGE_MS } = await import('../src/flags.ts');
+    let now = 0;
+    let asked = 0;
+    let answer: () => Promise<Array<{ name: string; enabled: boolean }>> = async () => [
+        { name: 'DriveSmallFileUpload', enabled: true },
+        { name: 'Other', enabled: false },
+    ];
+    const flags = new ProtonFlags(
+        () => {
+            asked++;
+
+            return answer();
+        },
+        () => {},
+        () => now,
+    );
+
+    assert.equal(await flags.isEnabled('DriveSmallFileUpload'), true);
+    assert.equal(await flags.isEnabled('Other'), false);
+    assert.equal(await flags.isEnabled('Unknown'), false);
+    assert.equal(asked, 1, 'one question for many uploads');
+
+    now += FLAGS_MAX_AGE_MS + 1;
+    answer = async () => {
+        throw new Error('offline');
+    };
+    assert.equal(await flags.isEnabled('DriveSmallFileUpload'), false, 'no answer is off');
+    assert.equal(await flags.isEnabled('DriveSmallFileUpload'), false);
+    assert.equal(asked, 2, 'a failure is not asked again at once');
+});
