@@ -235,3 +235,63 @@ func TestListingAFolderAsksOnceNotOncePerFile(t *testing.T) {
 		t.Errorf("listing 201 entries asked the helper %d times; the listing already said", d.stats)
 	}
 }
+
+// writableFake takes changes and does nothing with them; the busy count is
+// what is tested.
+type writableFake struct{ *fakeDrive }
+
+func (writableFake) Write(_ context.Context, _ string, _ int64, r io.Reader) error {
+	_, err := io.Copy(io.Discard, r)
+
+	return err
+}
+func (writableFake) Mkdir(context.Context, string) error        { return nil }
+func (writableFake) Move(context.Context, string, string) error { return nil }
+func (writableFake) Copy(context.Context, string, string) error { return nil }
+func (writableFake) Trash(context.Context, string) error        { return nil }
+
+// Busy is said once when changes start and once when the last one ends, not
+// for every change in between.
+func TestBusyIsSaidOnceForOverlappingChanges(t *testing.T) {
+	fs := NewFS(writableFake{newFakeDrive()})
+
+	var mu sync.Mutex
+	var said []bool
+	fs.SetOnBusy(func(busy bool) {
+		mu.Lock()
+		said = append(said, busy)
+		mu.Unlock()
+	})
+
+	ctx := context.Background()
+
+	up, err := fs.OpenFile(WithSize(ctx, 2), "/new.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fs.Mkdir(ctx, "/Folder", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := up.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	if len(said) != 1 || !said[0] {
+		t.Errorf("while the upload runs: %v, want [true]", said)
+	}
+	mu.Unlock()
+
+	if err := up.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(said) != 2 || said[1] {
+		t.Errorf("after the last change: %v, want [true false]", said)
+	}
+}

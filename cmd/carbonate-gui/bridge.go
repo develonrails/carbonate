@@ -75,6 +75,10 @@ type bridge struct {
 	// onDriveChange tells the window the helper started, stopped or began
 	// starting, so that its switch can say so.
 	onDriveChange func()
+
+	// onDriveBusy tells the window that changes to Drive started, or that
+	// all of them finished.
+	onDriveBusy func(bool)
 }
 
 func newBridge() *bridge {
@@ -596,7 +600,9 @@ func (b *bridge) startDrive() {
 	}
 
 	b.helper = h
-	b.files.Set(drive.NewFS(h))
+	fs := drive.NewFS(h)
+	fs.SetOnBusy(b.driveBusy)
+	b.files.Set(fs)
 	b.mu.Unlock()
 
 	fmt.Fprintln(activity, "Drive: serving your files")
@@ -705,6 +711,23 @@ func (b *bridge) setOnDriveChange(f func()) {
 	b.mu.Lock()
 	b.onDriveChange = f
 	b.mu.Unlock()
+}
+
+// setOnDriveBusy says who hears that changes started or all finished.
+func (b *bridge) setOnDriveBusy(f func(bool)) {
+	b.mu.Lock()
+	b.onDriveBusy = f
+	b.mu.Unlock()
+}
+
+func (b *bridge) driveBusy(busy bool) {
+	b.mu.Lock()
+	notify := b.onDriveBusy
+	b.mu.Unlock()
+
+	if notify != nil {
+		notify(busy)
+	}
 }
 
 // driveChanged is called without the lock held, from whichever goroutine

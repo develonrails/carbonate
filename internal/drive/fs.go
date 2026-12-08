@@ -37,6 +37,38 @@ type FS struct {
 	// to the helper, each with an answer already in hand.
 	mu    sync.Mutex
 	known map[string]knownEntry
+
+	// busy counts changes in progress; onBusy hears when that goes from
+	// none to some and back, for a status that says something is under way.
+	busyMu sync.Mutex
+	busy   int
+	onBusy func(bool)
+}
+
+// SetOnBusy says who hears that changes started or all finished. Set before
+// the file system is served.
+func (f *FS) SetOnBusy(on func(busy bool)) { f.onBusy = on }
+
+func (f *FS) begin() {
+	f.busyMu.Lock()
+	f.busy++
+	first := f.busy == 1
+	f.busyMu.Unlock()
+
+	if first && f.onBusy != nil {
+		f.onBusy(true)
+	}
+}
+
+func (f *FS) end() {
+	f.busyMu.Lock()
+	f.busy--
+	last := f.busy == 0
+	f.busyMu.Unlock()
+
+	if last && f.onBusy != nil {
+		f.onBusy(false)
+	}
 }
 
 type knownEntry struct {
@@ -208,6 +240,8 @@ func (f *FS) create(ctx context.Context, name string, flag int) (webdav.File, er
 		return nil, errReadOnly
 	}
 
+	f.begin()
+
 	return &upload{fs: f, w: w, ctx: ctx, path: p, size: sizeFrom(ctx)}, nil
 }
 
@@ -217,6 +251,8 @@ func (f *FS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
 		return err
 	}
 
+	f.begin()
+	defer f.end()
 	defer f.forget(p)
 
 	return w.Mkdir(ctx, p)
@@ -230,6 +266,8 @@ func (f *FS) RemoveAll(ctx context.Context, name string) error {
 		return err
 	}
 
+	f.begin()
+	defer f.end()
 	defer f.forget(p)
 
 	return w.Trash(ctx, p)
@@ -246,6 +284,8 @@ func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
 		return err
 	}
 
+	f.begin()
+	defer f.end()
 	defer f.forget(from, to)
 
 	return w.Move(ctx, from, to)
@@ -302,6 +342,8 @@ func (f *FS) Transfer(ctx context.Context, move bool, oldName, newName string, o
 		}
 	}
 
+	f.begin()
+	defer f.end()
 	defer f.forget(from, to)
 
 	if _, err := f.stat(ctx, to); err == nil {
@@ -405,6 +447,7 @@ func (u *upload) Close() error {
 	}
 
 	u.closed = true
+	defer u.fs.end()
 	u.start()
 
 	switch {

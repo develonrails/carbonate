@@ -172,6 +172,11 @@ type ui struct {
 	driveSettings *adw.PreferencesGroup
 	renderFiles   func()
 
+	// serveSwitch is Serve to Files, for the sidebar's menu to turn off;
+	// sidebar is Drive in Files' cloud section (sidebar.go).
+	serveSwitch *adw.SwitchRow
+	sidebar     *sidebar
+
 	bridgePassword *adw.ActionRow
 	usernameRow    *adw.ActionRow
 	calendarRow    *adw.ActionRow
@@ -213,8 +218,12 @@ func newUI(app *adw.Application, background bool) *ui {
 			if row := u.services[proton.Drive]; row != nil {
 				row.render(message)
 			}
+
+			u.sidebar.driveProblem(message)
 		})
 	})
+
+	u.startSidebar()
 
 	// Closing the window is not always quitting. Someone who asked for the
 	// bridge to keep serving means the button to mean "put it away", and a

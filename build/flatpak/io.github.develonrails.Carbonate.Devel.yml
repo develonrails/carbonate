@@ -40,6 +40,14 @@ finish-args:
   # it: it runs in a sandbox of its own (internal/drive/helper.go).
   - --filesystem=xdg-config/gtk-3.0
 
+  # Proton Drive in the cloud section of GNOME Files' sidebar (sidebar.go):
+  # Files opens it as a local folder, which for a WebDAV location is GVfs's
+  # FUSE path — there only while it is mounted, so carbonate mounts it. GIO
+  # inside the sandbox can only do that through GVfs's daemons. This also
+  # reaches the user's other GVfs locations; carbonate only ever mounts and
+  # unmounts its own.
+  - --talk-name=org.gtk.vfs.*
+
 modules:
   # The Drive helper: Proton's Drive SDK under Node, bundled to one file.
   # Built offline from drive-helper/package-lock.json — the packages are
@@ -102,6 +110,8 @@ modules:
       # with its own sandbox, session, keyring entry and bus name.
       - sed -e 's/^Name=Carbonate$/Name=Carbonate (Devel)/'
         -e 's/^Icon=.*/Icon=io.github.develonrails.Carbonate.Devel/'
+        -e 's/^BusName=.*/BusName=io.github.develonrails.Carbonate.Devel.CloudProviders/'
+        -e 's|^ObjectPath=.*|ObjectPath=/io/github/develonrails/Carbonate/Devel/CloudProviders|'
         build/flatpak/io.github.develonrails.Carbonate.desktop > devel.desktop
       - install -Dm644 devel.desktop
         /app/share/applications/io.github.develonrails.Carbonate.Devel.desktop
