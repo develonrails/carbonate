@@ -201,13 +201,20 @@ func (u *ui) driveGroup() *adw.PreferencesGroup {
 			glib.IdleAdd(func() {
 				serve.SetSensitive(true)
 
-				// Files are served through the bridge: asking for them
-				// with the bridge off starts it.
+				// Files are served through the same server as calendar and
+				// contacts: switched on with it stopped, it starts — for
+				// files only, leaving calendar and contacts as they were.
 				if on && !u.bridge.running() && u.startBridge != nil {
 					u.startBridge()
 					serve.SetSubtitle("Starting…")
 
 					return
+				}
+
+				// Switched off with nothing else needing the server, it
+				// stops.
+				if !on && u.stopIfUnwanted != nil {
+					u.stopIfUnwanted()
 				}
 
 				u.renderFiles()

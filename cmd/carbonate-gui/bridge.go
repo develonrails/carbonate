@@ -63,6 +63,11 @@ type bridge struct {
 	// for its row.
 	onDriveProblem func(string)
 
+	// calendarsOff keeps calendar and contacts from being served while the
+	// server runs for files: the two switches in the window are independent,
+	// and the server runs while either is on.
+	calendarsOff bool
+
 	// filesOff keeps Drive from being served while the bridge runs, for
 	// someone who wants the calendars served but not their files.
 	filesOff bool
@@ -110,6 +115,40 @@ func (b *bridge) connected() bool {
 	defer b.mu.Unlock()
 
 	return b.conn != nil
+}
+
+// setCalendars switches calendar and contacts on or off. It does not start or
+// stop the server; the window does that, by wantsServer.
+func (b *bridge) setCalendars(on bool) {
+	b.mu.Lock()
+	b.calendarsOff = !on
+	b.mu.Unlock()
+}
+
+// calendarsOn is the server's switch for calendar and contacts, asked on every
+// request to them.
+func (b *bridge) calendarsOn() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return !b.calendarsOff
+}
+
+// servingCalendars reports whether calendar and contacts are being served now.
+func (b *bridge) servingCalendars() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.cancel != nil && b.conn != nil && !b.calendarsOff
+}
+
+// wantsServer reports whether anything switched on needs the server: calendar
+// and contacts, connected and on, or Drive, connected and on.
+func (b *bridge) wantsServer() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return (b.conn != nil && !b.calendarsOff) || (b.driveSess != nil && !b.filesOff)
 }
 
 // servable reports whether there is anything to serve: calendars and
@@ -472,6 +511,8 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 			Watch:    watch,
 			Paths:    paths,
 			Files:    &b.files,
+
+			CalendarsOn: b.calendarsOn,
 		})
 	}()
 

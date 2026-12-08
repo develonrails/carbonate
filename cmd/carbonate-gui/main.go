@@ -166,6 +166,12 @@ type ui struct {
 	bridgeGroups []*adw.PreferencesGroup
 	startBridge  func()
 
+	// powerRow is Serve to your apps, shown while calendar and contacts are
+	// connected. stopIfUnwanted stops the server once neither switch needs
+	// it.
+	powerRow       *adw.SwitchRow
+	stopIfUnwanted func()
+
 	// driveSettings is the main page's Drive group — its switch, and the way
 	// to its own page — shown while Drive is connected. renderFiles brings
 	// the switch up to date.
@@ -200,8 +206,9 @@ func newUI(app *adw.Application, background bool) *ui {
 
 	u.installActions()
 
-	// Nothing runs yet, so this is set before anything can read it.
+	// Nothing runs yet, so these are set before anything can read them.
 	u.bridge.filesOff = u.prefs.FilesOff
+	u.bridge.calendarsOff = u.prefs.CalendarsOff
 
 	u.bridge.setOnDriveChange(func() {
 		glib.IdleAdd(func() {
@@ -692,6 +699,7 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 	power.SetTitle("Serve to your apps")
 	power.SetSubtitle("Stopped")
 	bridgeGroup.Add(power)
+	u.powerRow = power
 
 	settingsRow := adw.NewActionRow()
 	settingsRow.SetTitle("Bridge settings")
@@ -714,12 +722,24 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 
 	// The switch says what is true, not what was asked: it is moved back if
 	// starting fails. syncing keeps those moves from being taken as clicks.
+	//
+	// It is calendar and contacts' switch. The server under it also serves
+	// files, and runs while either switch is on; this one only says whether
+	// calendar and contacts are among what it serves.
 	syncing := false
 	setPower := func(on bool, status string) {
 		syncing = true
 		power.SetActive(on)
 		syncing = false
 		power.SetSubtitle(status)
+	}
+
+	showPower := func() {
+		if u.bridge.servingCalendars() {
+			setPower(true, "Running on "+u.prefs.listenOn())
+		} else {
+			setPower(false, "Stopped")
+		}
 	}
 
 	start := func() {
@@ -732,7 +752,9 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 		}
 
 		power.SetSensitive(false)
-		power.SetSubtitle("Starting…")
+		if u.bridge.calendarsOn() && u.bridge.connected() {
+			power.SetSubtitle("Starting…")
+		}
 
 		go func() {
 			err := u.bridge.start(addr, u.activity, every)
@@ -750,7 +772,7 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 					return
 				}
 
-				setPower(true, "Running on "+addr)
+				showPower()
 
 				// The address, the account or the bridge password may have
 				// changed since the bookmark was made; it follows them.
@@ -783,16 +805,12 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 			// again — the switch says what is true now.
 			glib.IdleAdd(func() {
 				power.SetSensitive(true)
+				showPower()
 
-				if u.bridge.running() {
-					setPower(true, "Running on "+u.prefs.listenOn())
-
-					return
+				if !u.bridge.running() {
+					address.SetSensitive(true)
+					u.watch.SetSensitive(true)
 				}
-
-				setPower(false, "Stopped")
-				address.SetSensitive(true)
-				u.watch.SetSensitive(true)
 			})
 		}()
 	}
@@ -802,22 +820,41 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 			return
 		}
 
+		on := power.Active()
+		u.bridge.setCalendars(on)
+		u.prefs.CalendarsOff = !on
+		_ = u.prefs.save()
+
 		switch {
-		case power.Active() && !u.bridge.running():
+		case on && !u.bridge.running():
 			start()
-		case !power.Active() && u.bridge.running():
+		case !on && !u.bridge.wantsServer():
+			// Nothing else needs the server: it goes.
 			stop()
+		default:
+			// The server stays for files; calendar and contacts are let
+			// in, or turned away, from now on.
+			showPower()
 		}
 	})
 
-	if u.bridge.running() {
-		setPower(true, "Running on "+u.prefs.listenOn())
+	showPower()
+
+	// startBridge starts the server for whatever is switched on — calendar
+	// and contacts, files, or both — and leaves the switches as they are.
+	u.startBridge = func() {
+		if !u.bridge.running() && u.bridge.wantsServer() {
+			if u.bridge.calendarsOn() && u.bridge.connected() {
+				setPower(true, "Starting…")
+			}
+
+			start()
+		}
 	}
 
-	u.startBridge = func() {
-		if !u.bridge.running() {
-			setPower(true, "Starting…")
-			start()
+	u.stopIfUnwanted = func() {
+		if u.bridge.running() && !u.bridge.wantsServer() {
+			stop()
 		}
 	}
 
@@ -912,6 +949,12 @@ func (u *ui) refreshBridge(andStart bool) {
 
 	for _, g := range u.bridgeGroups {
 		g.SetVisible(servable)
+	}
+
+	// With only Drive connected, there are no calendar and contacts to
+	// switch; Drive has its own switch.
+	if u.powerRow != nil {
+		u.powerRow.SetVisible(u.bridge.connected())
 	}
 
 	if u.usernameRow != nil {

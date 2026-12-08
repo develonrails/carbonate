@@ -33,7 +33,11 @@ const maxWatchInterval = 30 * time.Minute
 // A failing check doubles the wait, up to maxWatchInterval, and success puts
 // it straight back. Proton rate-limits, and a watch set to half a minute that
 // kept that pace through an outage would be the thing that earned the limit.
-func (b *Backend) Watch(ctx context.Context, every time.Duration, out io.Writer) {
+//
+// on, if given, pauses it: while it says no — calendar and contacts switched
+// off in the window, the server still running for files — Proton is not
+// asked at all.
+func (b *Backend) Watch(ctx context.Context, every time.Duration, out io.Writer, on func() bool) {
 	if every <= 0 {
 		return
 	}
@@ -49,6 +53,12 @@ func (b *Backend) Watch(ctx context.Context, every time.Duration, out io.Writer)
 
 			return
 		case <-timer.C:
+		}
+
+		if on != nil && !on() {
+			wait = every
+
+			continue
 		}
 
 		if b.check(ctx) {

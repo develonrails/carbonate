@@ -64,6 +64,11 @@ type Options struct {
 	// Files is served as WebDAV from the root of the address — Proton Drive,
 	// when it is connected. Nil serves an empty folder.
 	Files webdav.FileSystem
+
+	// CalendarsOn, if given, switches calendar and contacts on and off while
+	// the server keeps running for files: off, their paths answer 503 and
+	// Proton is not watched for changes. Nil is always on.
+	CalendarsOn func() bool
 }
 
 // PathsFile returns where the addresses of calendars created through
@@ -103,9 +108,10 @@ func Serve(ctx context.Context, conn *proton.Conn, opts Options) error {
 		}
 		addressBook := carddav.New(carddav.NewStore(conn, activity))
 
-		go calendars.Watch(ctx, opts.Watch, activity)
+		go calendars.Watch(ctx, opts.Watch, activity, opts.CalendarsOn)
 
-		calendarsHandler, addressBookHandler = calendars.Handler(), addressBook.Handler()
+		calendarsHandler = switchable(calendars.Handler(), opts.CalendarsOn)
+		addressBookHandler = switchable(addressBook.Handler(), opts.CalendarsOn)
 	}
 
 	guarded := LocalOnly(addr, Authenticated(username, password, Logged(Routes(calendarsHandler, addressBookHandler, opts.Files, activity), activity)))
@@ -159,6 +165,26 @@ has no dialog of its own — see docs/SETUP.md.
 // ways a client given less than their full address finds them, and files
 // from the root. A nil calendar or address book handler — only Drive
 // connected — leaves its paths answering 404; nil files is an empty folder.
+// switchable answers 503 while on says no. Unavailable, not missing: a 404
+// could read to a calendar app as the calendar being gone, while this is a
+// pause that ends when the switch goes back on.
+func switchable(h http.Handler, on func() bool) http.Handler {
+	if on == nil {
+		return h
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !on() {
+			w.Header().Set("Retry-After", "300")
+			http.Error(w, "calendar and contacts are switched off in Carbonate", http.StatusServiceUnavailable)
+
+			return
+		}
+
+		h.ServeHTTP(w, r)
+	})
+}
+
 func Routes(calendars, addressBook http.Handler, files webdav.FileSystem, activity io.Writer) http.Handler {
 	if calendars == nil {
 		calendars = http.NotFoundHandler()

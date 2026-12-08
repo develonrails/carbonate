@@ -36,6 +36,10 @@ type prefs struct {
 	// FilesOff keeps Drive from being served while the bridge runs. Off
 	// rather than on, so that Drive is served unless someone said not to.
 	FilesOff bool `json:"filesOff,omitempty"`
+
+	// CalendarsOff does the same for calendar and contacts: Serve to your
+	// apps, switched off, stays off across a restart, as Serve to Files does.
+	CalendarsOff bool `json:"calendarsOff,omitempty"`
 }
 
 // defaultAddress is where clients are told to look, and so where a bridge

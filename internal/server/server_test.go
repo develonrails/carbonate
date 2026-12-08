@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/net/webdav"
@@ -323,5 +324,39 @@ func TestTheFilesPasswordOpensFilesOnly(t *testing.T) {
 		if rec.Code != c.want {
 			t.Errorf("%s on %s = %d, want %d", c.user, c.path, rec.Code, c.want)
 		}
+	}
+}
+
+// Switched off, calendar and contacts answer 503 — a pause, not a calendar
+// gone — while files are still served.
+func TestCalendarsSwitchOffWithoutTakingFilesAlong(t *testing.T) {
+	var on atomic.Bool
+
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusMultiStatus) })
+	root := Routes(switchable(ok, on.Load), switchable(ok, on.Load), nil, nil)
+
+	call := func(method, path string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Depth", "1")
+		root.ServeHTTP(rec, req)
+
+		return rec.Code
+	}
+
+	for _, p := range []string{"/caldav/", "/carddav/", "/.well-known/caldav"} {
+		if code := call("PROPFIND", p); code != http.StatusServiceUnavailable {
+			t.Errorf("PROPFIND %s while off = %d, want 503", p, code)
+		}
+	}
+
+	if code := call("PROPFIND", "/"); code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND / while calendars are off = %d; files must stay", code)
+	}
+
+	on.Store(true)
+
+	if code := call("PROPFIND", "/caldav/"); code != http.StatusMultiStatus {
+		t.Errorf("PROPFIND /caldav/ back on = %d", code)
 	}
 }
