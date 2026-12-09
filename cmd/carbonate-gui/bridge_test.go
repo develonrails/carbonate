@@ -116,3 +116,59 @@ func TestTheFirstConnectionMakesAPassword(t *testing.T) {
 		t.Errorf("first connection: %q fresh=%v err=%v", password, fresh, err)
 	}
 }
+
+// The two switches are independent: the server is wanted while either is on
+// and has something connected behind it.
+func TestTheServerIsWantedWhileEitherSwitchIsOn(t *testing.T) {
+	b := connected(t, "pw")
+	b.conn = &proton.Conn{}
+
+	cases := []struct {
+		calendars, files bool
+		want             bool
+	}{
+		{true, true, true},
+		{true, false, true},
+		{false, true, true},
+		{false, false, false},
+	}
+
+	for _, c := range cases {
+		b.setCalendars(c.calendars)
+		b.filesOff = !c.files
+
+		if got := b.wantsServer(); got != c.want {
+			t.Errorf("calendars %v, files %v: wanted = %v", c.calendars, c.files, got)
+		}
+	}
+
+	// Drive not connected: its switch alone wants nothing.
+	b.driveSess = nil
+	b.setCalendars(false)
+	b.filesOff = false
+
+	if b.wantsServer() {
+		t.Error("files switched on with no Drive connected wanted the server")
+	}
+}
+
+func TestCalendarsAreServedOnlyWhileRunningAndOn(t *testing.T) {
+	b := connected(t, "pw")
+	b.conn = &proton.Conn{}
+
+	if b.servingCalendars() {
+		t.Error("served before the server runs")
+	}
+
+	b.cancel = func() {}
+
+	if !b.servingCalendars() {
+		t.Error("not served while running and on")
+	}
+
+	b.setCalendars(false)
+
+	if b.servingCalendars() || b.calendarsOn() {
+		t.Error("still served after switching off")
+	}
+}

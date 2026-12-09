@@ -63,7 +63,7 @@ func TestWatchKeepsPaceWhileHealthy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 
-	b.Watch(ctx, every, nil)
+	b.Watch(ctx, every, nil, nil)
 
 	// Deliberately loose: this asserts that the interval did not grow, not
 	// that the scheduler is punctual.
@@ -96,7 +96,7 @@ func TestWatchDoesNothingWhenDisabled(t *testing.T) {
 	done := make(chan struct{})
 
 	go func() {
-		b.Watch(context.Background(), 0, nil)
+		b.Watch(context.Background(), 0, nil, nil)
 		close(done)
 	}()
 
@@ -124,9 +124,24 @@ func TestWatchSaysWhenItWillTryAgain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	b.Watch(ctx, 10*time.Millisecond, &log)
+	b.Watch(ctx, 10*time.Millisecond, &log, nil)
 
 	if !strings.Contains(log.String(), "trying again in") {
 		t.Errorf("the watch never said when it would retry:\n%s", log.String())
+	}
+}
+
+// Switched off, the watch does not ask Proton at all.
+func TestWatchAsksNothingWhileSwitchedOff(t *testing.T) {
+	fake := newFake()
+	b := New(fake, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	b.Watch(ctx, 10*time.Millisecond, nil, func() bool { return false })
+
+	if fake.tokenCalls != 0 {
+		t.Errorf("asked Proton %d times while switched off", fake.tokenCalls)
 	}
 }

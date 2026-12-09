@@ -51,6 +51,10 @@ type sidebar struct {
 	// problem is the last thing Drive said went wrong, until it serves again.
 	problem string
 
+	// swept is set once a mount left over from before this start has been
+	// looked for.
+	swept bool
+
 	// busy is whether changes to Drive are under way, and has been for long
 	// enough to be worth an icon.
 	busy, showBusy bool
@@ -174,10 +178,24 @@ func (s *sidebar) update() {
 
 	if !s.wanted() {
 		s.exp.Set(cloudprovider.Account{Status: cloudprovider.Invalid})
+
+		// A mount left by a carbonate that did not get to quit — killed,
+		// or a crash — is not this one's to keep either: once, at the
+		// first look, it goes too.
+		if !s.swept {
+			s.swept = true
+			if s.path == "" {
+				s.uri = places.URI(server.FilesUser, s.u.prefs.listenOn())
+				s.path = gio.NewFileForURI(s.uri).Path()
+			}
+		}
+
 		s.unmount()
 
 		return
 	}
+
+	s.swept = true
 
 	uri := places.URI(server.FilesUser, s.u.prefs.listenOn())
 	if uri != s.uri {

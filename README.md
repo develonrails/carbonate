@@ -145,7 +145,8 @@ which; right-click it to open Drive on the web or stop serving it. Browse, open,
 folders, rename, move, copy and delete, as in any folder; a file uploaded over
 another becomes a new version of it, and what is deleted goes to Drive's
 trash, from where Proton's apps can restore it. **Serve to Files** stops and starts
-serving Drive, the way the bridge's own switch does for calendar and contacts;
+serving Drive, and the bridge's own switch does the same for calendar and
+contacts — each on its own, both remembered across a restart;
 **Drive settings** turns the sidebar entry off and on. Under the hood carbonate
 runs Proton's own Drive SDK, which takes care of Drive's end-to-end encryption;
 see [docs/FILES-PLAN.md](docs/FILES-PLAN.md).
