@@ -698,8 +698,12 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 	prefs.Add(u.heroGroup())
 	prefs.Add(u.servicesGroup())
 
+	// Named after the connection above it, as Drive's group is: since the
+	// two switches are independent, this one is calendar and contacts', not
+	// the whole bridge's.
+	// A group's title is markup, and a bare & makes it none at all: escaped.
 	bridgeGroup := adw.NewPreferencesGroup()
-	bridgeGroup.SetTitle("Bridge")
+	bridgeGroup.SetTitle("Calendar &amp; Contacts")
 
 	power := adw.NewSwitchRow()
 	power.SetTitle("Serve to your apps")
@@ -708,7 +712,8 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 	u.powerRow = power
 
 	settingsRow := adw.NewActionRow()
-	settingsRow.SetTitle("Bridge settings")
+	settingsRow.SetUseMarkup(false)
+	settingsRow.SetTitle("Calendar & Contacts settings")
 	settingsRow.SetSubtitle("Address, password, and how to set up your apps")
 	settingsRow.SetActivatable(true)
 	settingsRow.AddSuffix(gtk.NewImageFromIconName("go-next-symbolic"))
@@ -944,7 +949,7 @@ func (u *ui) bridgeSettingsPage() (*adw.NavigationPage, *adw.EntryRow) {
 	prefs.Add(details)
 	prefs.Add(checking)
 
-	return u.page("Bridge settings", scrolled(prefs)), address
+	return u.page("Calendar & Contacts settings", scrolled(prefs)), address
 }
 
 // refreshBridge shows the bridge while there is something to serve, and

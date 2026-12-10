@@ -1,7 +1,7 @@
 # Connecting a client
 
 `carbonate serve` listens on `127.0.0.1:8080`. Sign in as your Proton address
-with the bridge password Carbonate shows — in Bridge settings, or printed by
+with the bridge password Carbonate shows — in Calendar & Contacts settings, or printed by
 `carbonate auth` the first time.
 
 | | |
