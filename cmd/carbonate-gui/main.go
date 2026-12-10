@@ -178,6 +178,11 @@ type ui struct {
 	driveSettings *adw.PreferencesGroup
 	renderFiles   func()
 
+	// home is the main page's content, which the window is fitted to, and
+	// homeScroll the room it has.
+	home       *adw.PreferencesPage
+	homeScroll *gtk.ScrolledWindow
+
 	// serveSwitch is Serve to Files, for the sidebar's menu to turn off;
 	// sidebar is Drive in Files' cloud section (sidebar.go).
 	serveSwitch *adw.SwitchRow
@@ -195,10 +200,9 @@ func newUI(app *adw.Application, background bool) *ui {
 
 	u.window = adw.NewApplicationWindow(&app.Application)
 	u.window.SetTitle("Carbonate")
-	// Tall enough for the whole main page — calendar, bridge and Drive all
-	// connected — without scrolling; measured, not guessed. A smaller screen
-	// shrinks it, and the page scrolls.
-	u.window.SetDefaultSize(600, 880)
+	// A first guess: once the main page is up, the window is fitted to it
+	// (fit.go), and again whenever a service is connected or disconnected.
+	u.window.SetDefaultSize(600, 700)
 
 	// The icon is found by name, from the theme, under the application ID.
 	// Wayland matches it to the .desktop file; X11 needs to be told.
@@ -418,6 +422,7 @@ func (u *ui) show() {
 	}
 
 	u.window.Present()
+	u.fitWindow()
 }
 
 // say reports progress, from any goroutine.
@@ -689,6 +694,7 @@ func (u *ui) unlockPage() *adw.NavigationPage {
 // is a page further on, out of the way once that is done.
 func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 	prefs := adw.NewPreferencesPage()
+	u.home = prefs
 	prefs.Add(u.heroGroup())
 	prefs.Add(u.servicesGroup())
 
@@ -860,7 +866,11 @@ func (u *ui) homePage(andStart bool) *adw.NavigationPage {
 
 	u.refreshBridge(andStart)
 
-	return u.page("Carbonate", scrolled(prefs))
+	u.homeScroll = scrolled(prefs)
+	page := u.page("Carbonate", u.homeScroll)
+	page.ConnectShown(u.fitWindow)
+
+	return page
 }
 
 // bridgeSettingsPage holds everything needed once, to set up a client: the
@@ -964,6 +974,9 @@ func (u *ui) refreshBridge(andStart bool) {
 	if servable && andStart && u.startBridge != nil {
 		u.startBridge()
 	}
+
+	// Groups came or went: the window follows.
+	u.fitWindow()
 }
 
 // copyableRow shows a value with a button that copies it, since every one of
