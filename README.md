@@ -125,8 +125,8 @@ Open Carbonate and press **Connect** next to **Calendar & Contacts**. Your
 browser opens Proton's own sign-in page; sign in there — with whatever second
 factor, security key or verification your account asks for — and Carbonate
 picks up the connection and starts serving. It never sees your Proton
-password. **Bridge settings** shows the address and the bridge password to give
-your calendar app. Turning on **Start at login** asks your system for
+password. **Calendar & Contacts settings** shows the address and the bridge
+password to give your calendar app. Turning on **Start at login** asks your system for
 permission to run in the background, so the bridge is already there the next
 time your apps look for it — you can withdraw that later in your system's
 background app settings.
@@ -145,7 +145,7 @@ which; right-click it to open Drive on the web or stop serving it. Browse, open,
 folders, rename, move, copy and delete, as in any folder; a file uploaded over
 another becomes a new version of it, and what is deleted goes to Drive's
 trash, from where Proton's apps can restore it. **Serve to Files** stops and starts
-serving Drive, and the bridge's own switch does the same for calendar and
+serving Drive, and **Serve to your apps** does the same for calendar and
 contacts — each on its own, both remembered across a restart;
 **Drive settings** turns the sidebar entry off and on. Under the hood carbonate
 runs Proton's own Drive SDK, which takes care of Drive's end-to-end encryption;
