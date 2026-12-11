@@ -140,13 +140,16 @@ func Export(conn *dbus.Conn, busName string, root dbus.ObjectPath, name string, 
 	return e, nil
 }
 
+// accountProps leaves announcing changes to Set, which says them all in one
+// PropertiesChanged: one per property would have every Files window rebuild
+// its sidebar row once for each.
 func accountProps(a Account) map[string]*prop.Prop {
 	return map[string]*prop.Prop{
-		"Name":          {Value: a.Name, Emit: prop.EmitTrue},
-		"Icon":          {Value: a.Icon, Emit: prop.EmitTrue},
-		"Path":          {Value: a.Path, Emit: prop.EmitTrue},
-		"Status":        {Value: int32(a.Status), Emit: prop.EmitTrue},
-		"StatusDetails": {Value: a.Details, Emit: prop.EmitTrue},
+		"Name":          {Value: a.Name, Emit: prop.EmitFalse},
+		"Icon":          {Value: a.Icon, Emit: prop.EmitFalse},
+		"Path":          {Value: a.Path, Emit: prop.EmitFalse},
+		"Status":        {Value: int32(a.Status), Emit: prop.EmitFalse},
+		"StatusDetails": {Value: a.Details, Emit: prop.EmitFalse},
 	}
 }
 
@@ -159,9 +162,11 @@ func (e *Exporter) Set(a Account) {
 	old := e.current
 	e.current = a
 
-	set := func(name string, changed bool, value any) {
-		if changed {
+	changed := map[string]dbus.Variant{}
+	set := func(name string, differs bool, value any) {
+		if differs {
 			e.accountProps.SetMust(accountIface, name, value)
+			changed[name] = dbus.MakeVariant(value)
 		}
 	}
 
@@ -169,10 +174,11 @@ func (e *Exporter) Set(a Account) {
 	set("Icon", old.Icon != a.Icon, a.Icon)
 	set("Path", old.Path != a.Path, a.Path)
 	set("StatusDetails", old.Details != a.Details, a.Details)
-
-	// Last: Files rebuilds the row when the status changes, and should find
-	// the rest already up to date.
 	set("Status", old.Status != a.Status, int32(a.Status))
+
+	if len(changed) > 0 {
+		_ = e.conn.Emit(e.account, "org.freedesktop.DBus.Properties.PropertiesChanged", accountIface, changed, []string{})
+	}
 }
 
 // Close gives up the bus name and takes everything off the bus.
@@ -259,6 +265,16 @@ type description struct {
 	State   []dbus.Variant
 }
 
+// enabled is whether the menu's actions may run: not while the account is
+// hidden. Anyone on the session bus can call them; a hidden entry has no
+// menu to be called from.
+func (g actionGroup) enabled() bool {
+	g.e.mu.Lock()
+	defer g.e.mu.Unlock()
+
+	return g.e.current.Status != Invalid
+}
+
 func (g actionGroup) find(name string) (Action, bool) {
 	for _, a := range g.e.actions {
 		if a.Name == name {
@@ -283,13 +299,13 @@ func (g actionGroup) Describe(name string) (description, *dbus.Error) {
 		return description{}, dbus.MakeFailedError(errors.New("no such action: " + name))
 	}
 
-	return description{Enabled: true, State: []dbus.Variant{}}, nil
+	return description{Enabled: g.enabled(), State: []dbus.Variant{}}, nil
 }
 
 func (g actionGroup) DescribeAll() (map[string]description, *dbus.Error) {
 	out := map[string]description{}
 	for _, a := range g.e.actions {
-		out[a.Name] = description{Enabled: true, State: []dbus.Variant{}}
+		out[a.Name] = description{Enabled: g.enabled(), State: []dbus.Variant{}}
 	}
 
 	return out, nil
@@ -299,6 +315,10 @@ func (g actionGroup) Activate(name string, _ []dbus.Variant, _ map[string]dbus.V
 	a, ok := g.find(name)
 	if !ok {
 		return dbus.MakeFailedError(errors.New("no such action: " + name))
+	}
+
+	if !g.enabled() {
+		return dbus.MakeFailedError(errors.New("the account is not shown: " + name))
 	}
 
 	if a.Run != nil {

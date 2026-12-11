@@ -36,14 +36,22 @@ export class ProtonFlags {
 
     async isEnabled(flag: string): Promise<boolean> {
         if (!this.answer || this.now() - this.answer.at > FLAGS_MAX_AGE_MS) {
-            const enabled = this.fetch().then(
-                (toggles) => new Set(toggles.filter((t) => t.enabled).map((t) => t.name)),
-                (error) => {
+            // Whatever the answer holds is checked, and anything that goes
+            // wrong — no answer, or one not shaped as expected — is "off".
+            const enabled = this.fetch()
+                .then(
+                    (toggles) =>
+                        new Set(
+                            (Array.isArray(toggles) ? toggles : [])
+                                .filter((t) => t && typeof t.name === 'string' && t.enabled === true)
+                                .map((t) => t.name),
+                        ),
+                )
+                .catch((error) => {
                     this.log('Proton feature flags', error);
 
                     return new Set<string>();
-                },
-            );
+                });
             this.answer = { at: this.now(), enabled };
         }
 

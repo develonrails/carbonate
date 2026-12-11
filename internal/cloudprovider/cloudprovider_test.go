@@ -119,10 +119,12 @@ func TestAStatusChangeIsAnnouncedAndNothingElse(t *testing.T) {
 
 	changed := map[string]any{}
 	deadline := time.After(2 * time.Second)
+	received := 0
 
 	for len(changed) < 2 {
 		select {
 		case s := <-signals:
+			received++
 			for k, v := range s.Body[1].(map[string]dbus.Variant) {
 				if _, seen := changed[k]; seen {
 					t.Errorf("%s announced twice", k)
@@ -139,6 +141,10 @@ func TestAStatusChangeIsAnnouncedAndNothingElse(t *testing.T) {
 		t.Errorf("announced %v", changed)
 	}
 
+	if received != 1 {
+		t.Errorf("the change took %d signals; one says it all", received)
+	}
+
 	select {
 	case s := <-signals:
 		t.Errorf("more was announced: %v", s.Body)
@@ -151,7 +157,7 @@ func TestTheMenuNamesActionsThatRun(t *testing.T) {
 	server, client := connect(t, addr), connect(t, addr)
 
 	ran := make(chan string, 1)
-	_, err := Export(server, testBus, testRoot, "Carbonate", []Action{
+	e, err := Export(server, testBus, testRoot, "Carbonate", []Action{
 		{Name: "open-web", Label: "Open Proton Drive on the web", Run: func() { ran <- "open-web" }},
 		{Name: "stop", Label: "Stop serving Drive"},
 	})
@@ -160,6 +166,14 @@ func TestTheMenuNamesActionsThatRun(t *testing.T) {
 	}
 
 	account := client.Object(testBus, testRoot+"/Account")
+
+	// Hidden, the account's actions are off: anyone on the bus could call
+	// them, and there is no menu to call them from.
+	if err := account.Call(actionsIface+".Activate", 0, "open-web", []dbus.Variant{}, map[string]dbus.Variant{}).Err; err == nil {
+		t.Error("an action ran while the account was hidden")
+	}
+
+	e.Set(Account{Name: "Proton Drive", Icon: "folder-remote", Path: "/p", Status: Idle})
 
 	var groups []menuGroup
 	if err := account.Call(menusIface+".Start", 0, []uint32{0}).Store(&groups); err != nil {

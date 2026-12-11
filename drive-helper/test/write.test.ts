@@ -495,3 +495,10 @@ test("Proton's flags: asked once an hour, off when unanswered, never assumed on"
     assert.equal(await flags.isEnabled('DriveSmallFileUpload'), false);
     assert.equal(asked, 2, 'a failure is not asked again at once');
 });
+
+test("Proton's flags: an answer not shaped as expected is off, not an error", async () => {
+    const { ProtonFlags } = await import('../src/flags.ts');
+    const flags = new ProtonFlags(async () => [null, { name: 'DriveSmallFileUpload', enabled: 'yes' }, 7] as never, () => {});
+
+    assert.equal(await flags.isEnabled('DriveSmallFileUpload'), false);
+});

@@ -43,9 +43,11 @@ finish-args:
   # Proton Drive in the cloud section of GNOME Files' sidebar (sidebar.go):
   # Files opens it as a local folder, which for a WebDAV location is GVfs's
   # FUSE path — there only while it is mounted, so carbonate mounts it. GIO
-  # inside the sandbox can only do that through GVfs's daemons. This also
-  # reaches the user's other GVfs locations; carbonate only ever mounts and
-  # unmounts its own.
+  # inside the sandbox can only do that through GVfs's daemons. That is
+  # near-host access: GVfs would mount the user's other locations (SMB, SFTP,
+  # WebDAV) with passwords from the host keyring, and serves trash:// and
+  # recent://. carbonate only ever mounts and unmounts its own Drive address;
+  # the Drive helper, in its own sandbox, has no bus at all.
   - --talk-name=org.gtk.vfs.*
 
 modules:
