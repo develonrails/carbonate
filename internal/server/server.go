@@ -161,10 +161,6 @@ has no dialog of its own — see docs/SETUP.md.
 	}
 }
 
-// Routes is what the bridge serves behind its password: both protocols, the
-// ways a client given less than their full address finds them, and files
-// from the root. A nil calendar or address book handler — only Drive
-// connected — leaves its paths answering 404; nil files is an empty folder.
 // switchable answers 503 while on says no. Unavailable, not missing: a 404
 // could read to a calendar app as the calendar being gone, while this is a
 // pause that ends when the switch goes back on.
@@ -185,6 +181,10 @@ func switchable(h http.Handler, on func() bool) http.Handler {
 	})
 }
 
+// Routes is what the bridge serves behind its password: both protocols, the
+// ways a client given less than their full address finds them, and files
+// from the root. A nil calendar or address book handler — only Drive
+// connected — leaves its paths answering 404; nil files is an empty folder.
 func Routes(calendars, addressBook http.Handler, files webdav.FileSystem, activity io.Writer) http.Handler {
 	if calendars == nil {
 		calendars = http.NotFoundHandler()

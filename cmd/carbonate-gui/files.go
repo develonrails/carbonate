@@ -27,14 +27,18 @@ import (
 //
 // previous is the bookmark carbonate added before, if any: it is replaced,
 // so a change of address or account leaves no dead one behind.
-func placeDrive(on bool, previous, user, addr, password string) (string, error) {
+//
+// keepPassword leaves the password alone when the bookmark goes: with the
+// cloud entry in the sidebar, the password is the entry's, for the mount
+// behind it (sidebar.go), and only it stores and forgets it.
+func placeDrive(on bool, previous, user, addr, password string, keepPassword bool) (string, error) {
 	if !on {
 		if previous == "" {
 			return "", nil
 		}
 
 		errs := []error{places.RemoveBookmark(previous)}
-		if oldUser, oldAddr, ok := parseBookmark(previous); ok {
+		if oldUser, oldAddr, ok := parseBookmark(previous); ok && !keepPassword {
 			errs = append(errs, places.ForgetPassword(oldUser, oldAddr))
 		}
 
@@ -94,7 +98,7 @@ func (u *ui) applyShowInFiles(on, announce bool, done func(shown bool)) {
 	}
 
 	go func() {
-		uri, err := placeDrive(place, previous, user, addr, password)
+		uri, err := placeDrive(place, previous, user, addr, password, u.sidebar != nil)
 
 		glib.IdleAdd(func() {
 			// What the person asked for, and what is left in place, are

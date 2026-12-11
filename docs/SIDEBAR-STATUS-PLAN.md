@@ -20,6 +20,42 @@ Drive, and its menu worked.
 - `flatpak build-export` keeps the `[org.freedesktop.CloudProviders]` group
   (it adds an `Exec` key to it, which the collector ignores).
 
+## Review (11 December 2026)
+
+One reviewer on security, one on efficiency, over everything since the Drive
+write path (#40–#47). Nothing new adds steady requests to Proton: GVfs does no
+keep-alives on the mount, and the helper's idle pause holds. Fixed, each
+checked live in Devel:
+
+- **The files-only password outlived the entry.** With the cloud entry, no
+  path forgot it: switched off, disconnected or after an address change it
+  stayed in the keyring, where GVfs hands it to anything that mounts the
+  address. The entry now owns it: stored before mounting, forgotten when
+  Drive is not wanted, the address moves, or carbonate quits — and a leftover
+  from a crash is swept at the next start. Removing the old bookmark leaves
+  it alone.
+- **Keyring work ran on GTK's thread**, freezing the window behind a keyring
+  prompt for up to two minutes; it now runs one job at a time off it.
+- **A mount loop** where GVfs gives no FUSE path (no `gvfs-fuse`): every
+  update mounted again, hundreds of times a second. A mount that fails, or
+  gives no path, now waits for a real change before trying again.
+- **"Already mounted" was matched on English text**; GVfs translates it. Now
+  by error code.
+- **A mount finishing after the address or the wish changed** was left
+  behind; it is taken away. Quitting waits for a mount on its way too.
+- **The menu's actions ran for anyone on the session bus, also while
+  hidden**; they are off while the entry is hidden, Drive Settings only opens
+  from the main page, and a burst of Open on the Web opens one tab.
+- **The status flapped once per file** during a copy of many — and each
+  change was two signals, each rebuilding Files' sidebar. Now one timer at a
+  time, syncing held 2 s after the last change, one PropertiesChanged per
+  change: 15 files through GVfs gave one syncing, one up to date.
+- **Malformed flag data** from Proton could block uploads for an hour; it now
+  counts as off.
+
+`--talk-name=org.gtk.vfs.*` is near-host access (other mounts, `trash://`,
+`recent://`); the manifests say so plainly.
+
 ## Goal
 
 Proton Drive as an entry in the sidebar of GNOME Files, in its cloud section,
