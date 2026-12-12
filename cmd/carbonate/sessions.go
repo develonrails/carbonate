@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	api "github.com/ProtonMail/go-proton-api"
 )
 
 // cmdSessions shows the Proton sessions open for the account, and can clear
@@ -63,17 +65,9 @@ func cmdSessions(ctx context.Context, args []string, out io.Writer) error {
 	// other session at once, but that would sign the user out of the web app
 	// and their phone as well — a side effect nobody asked for while tidying
 	// up after a bridge.
-	ours := clientName()
-	current := conn.UID()
 	ended := 0
 
-	for _, s := range sessions {
-		// Every carbonate session carries the same client name, including the
-		// one doing the revoking.
-		if s.UID == current || s.LocalizedClientName != ours || !bool(s.Revocable) {
-			continue
-		}
-
+	for _, s := range staleSessions(sessions, conn.UID()) {
 		if err := conn.RevokeSession(ctx, s.UID); err != nil {
 			fmt.Fprintf(out, "  could not end the session from %s: %v\n", time.Unix(s.CreateTime, 0).Format("15:04"), err)
 
@@ -88,8 +82,55 @@ func cmdSessions(ctx context.Context, args []string, out io.Writer) error {
 	return nil
 }
 
-// clientName is how Proton labels the sessions carbonate opens, which follows
-// from the app version it reports.
+// staleSessions picks the sessions that -revoke-stale ends: carbonate's own,
+// apart from the one doing the revoking, and only those Proton lets go.
+//
+// Every carbonate session reports the same app version, so it is matched on
+// what the current session says about itself: its ClientID, which Proton does
+// not translate, else its client name. Never on a fixed English name: Proton
+// localises LocalizedClientName to the account's language, so on a French
+// account carbonate's sessions read "Proton Mail pour GNU/Linux" and a match
+// on "Proton Mail for GNU/Linux" ended none of them.
+func staleSessions(sessions []api.AuthSession, current string) []api.AuthSession {
+	var self *api.AuthSession
+
+	for i := range sessions {
+		if sessions[i].UID == current {
+			self = &sessions[i]
+
+			break
+		}
+	}
+
+	ours := func(s api.AuthSession) bool {
+		switch {
+		case self == nil:
+			// The current session is missing from the list. Fall back to
+			// the name an English account shows.
+			return s.LocalizedClientName == clientName()
+		case self.ClientID != "":
+			return s.ClientID == self.ClientID
+		default:
+			return s.LocalizedClientName == self.LocalizedClientName
+		}
+	}
+
+	var stale []api.AuthSession
+
+	for _, s := range sessions {
+		if s.UID == current || !bool(s.Revocable) || !ours(s) {
+			continue
+		}
+
+		stale = append(stale, s)
+	}
+
+	return stale
+}
+
+// clientName is how Proton labels the sessions carbonate opens on an English
+// account, which follows from the app version it reports. Other languages
+// translate it; see staleSessions.
 func clientName() string {
 	return "Proton Mail for GNU/Linux"
 }
