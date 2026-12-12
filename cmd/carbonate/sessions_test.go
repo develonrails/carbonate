@@ -58,3 +58,33 @@ func TestStaleSessionsCurrentMissing(t *testing.T) {
 		t.Fatalf("staleSessions = %v, want [old]", got)
 	}
 }
+
+func TestStaleSessionsLeavesUnnamedSessionsAlone(t *testing.T) {
+	// Nothing identifies the current session, so nothing identifies the rest
+	// either: an empty name must not pair off with another empty name and
+	// carry away a session carbonate never opened.
+	sessions := []api.AuthSession{
+		{UID: "someone-elses-phone", Revocable: true},
+		{UID: "web", ClientID: "web-account", LocalizedClientName: "Proton Account via the web", Revocable: true},
+		{UID: "me", Revocable: true},
+	}
+
+	if got := uids(staleSessions(sessions, "me")); len(got) != 0 {
+		t.Fatalf("staleSessions = %v, want none", got)
+	}
+}
+
+func TestStaleSessionsLeavesCarbonatesOtherServiceAlone(t *testing.T) {
+	// Calendar and Drive are separate sessions under app versions of their
+	// own, so a run for one does not reach into the other.
+	sessions := []api.AuthSession{
+		{UID: "drive", ClientID: "external-drive-carbonate", LocalizedClientName: "carbonate", Revocable: true},
+		{UID: "old", ClientID: "linux-mail", LocalizedClientName: "Proton Mail pour GNU/Linux", Revocable: true},
+		{UID: "me", ClientID: "linux-mail", LocalizedClientName: "Proton Mail pour GNU/Linux", Revocable: true},
+	}
+
+	got := uids(staleSessions(sessions, "me"))
+	if len(got) != 1 || got[0] != "old" {
+		t.Fatalf("staleSessions = %v, want [old]", got)
+	}
+}

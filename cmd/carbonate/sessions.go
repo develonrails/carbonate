@@ -85,12 +85,21 @@ func cmdSessions(ctx context.Context, args []string, out io.Writer) error {
 // staleSessions picks the sessions that -revoke-stale ends: carbonate's own,
 // apart from the one doing the revoking, and only those Proton lets go.
 //
-// Every carbonate session reports the same app version, so it is matched on
-// what the current session says about itself: its ClientID, which Proton does
-// not translate, else its client name. Never on a fixed English name: Proton
-// localises LocalizedClientName to the account's language, so on a French
-// account carbonate's sessions read "Proton Mail pour GNU/Linux" and a match
-// on "Proton Mail for GNU/Linux" ended none of them.
+// A session is matched on what the current session says about itself: its
+// ClientID, which Proton does not translate, else its client name. Never on a
+// fixed English name: Proton localises LocalizedClientName to the account's
+// language, so on a French account carbonate's sessions read "Proton Mail
+// pour GNU/Linux" and a match on "Proton Mail for GNU/Linux" ended none of
+// them.
+//
+// That ties the match to the service this connection signed in for. Carbonate
+// holds calendar and Drive as separate sessions under app versions of their
+// own, so a run started for calendar leaves a stale Drive session alone, and
+// the other way round. See proton.Service.
+//
+// A session that offers neither a ClientID nor a name is matched by nothing
+// at all, including another session in the same state: ending some other
+// client's session is worse than ending none.
 func staleSessions(sessions []api.AuthSession, current string) []api.AuthSession {
 	var self *api.AuthSession
 
@@ -111,7 +120,7 @@ func staleSessions(sessions []api.AuthSession, current string) []api.AuthSession
 		case self.ClientID != "":
 			return s.ClientID == self.ClientID
 		default:
-			return s.LocalizedClientName == self.LocalizedClientName
+			return self.LocalizedClientName != "" && s.LocalizedClientName == self.LocalizedClientName
 		}
 	}
 
