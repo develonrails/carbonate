@@ -79,12 +79,12 @@ func Addresses(ctx context.Context, conn *proton.Conn) ([]string, error) {
 //
 // The message is sent from the calendar member's own address, because that is
 // who Proton lets us sign as and who the event names as organiser.
-func tellGuests(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, method string, addresses []string) error {
+func tellGuests(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, zones []*ical.Component, method string, addresses []string) error {
 	if len(addresses) == 0 || !TellsGuests() {
 		return nil
 	}
 
-	body, err := itip(event, method, keys.Email)
+	body, err := itip(event, method, keys.Email, zones...)
 	if err != nil {
 		return err
 	}
@@ -210,7 +210,12 @@ func recipients(addresses []string) []*mail.Address {
 // VEVENT with METHOD:REQUEST asks people to come, and with METHOD:CANCEL tells
 // them it is off. An organiser is required either way, so the calendar
 // member's address stands in when the client named nobody.
-func itip(event *ical.Event, method, organiser string) (string, error) {
+//
+// A time zone an event names has to be defined beside it (RFC 5545 §3.6.5).
+// The client defined it for us, and a guest's mail client may know no more
+// than we were told: without it, "11:00 in Copenhagen" can be read as any
+// 11:00.
+func itip(event *ical.Event, method, organiser string, zones ...*ical.Component) (string, error) {
 	out := ical.NewEvent()
 
 	for name, props := range event.Props {
@@ -260,7 +265,7 @@ func itip(event *ical.Event, method, organiser string) (string, error) {
 	cal.Props.SetText(ical.PropVersion, "2.0")
 	cal.Props.SetText(ical.PropProductID, "-//carbonate//EN")
 	cal.Props.Set(&ical.Prop{Name: "METHOD", Value: method})
-	cal.Children = append(cal.Children, out.Component)
+	cal.Children = append(append(cal.Children, zones...), out.Component)
 
 	var buf strings.Builder
 	if err := ical.NewEncoder(&buf).Encode(cal); err != nil {

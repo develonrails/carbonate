@@ -142,6 +142,8 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 		return "", false, err
 	}
 
+	zones := zonesOf(ics)
+
 	// A recurring event and its exceptions arrive together, sharing a UID and
 	// told apart by which occurrence each replaces (RFC 4791 §4.1). The
 	// series is written first, so that an exception never lands before the
@@ -150,7 +152,7 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 	var anyCreated bool
 
 	for _, event := range events {
-		id, wasCreated, err := putOne(ctx, conn, calendarID, event)
+		id, wasCreated, err := putOne(ctx, conn, calendarID, event, zones)
 		if err != nil {
 			return "", false, err
 		}
@@ -161,7 +163,7 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 	return lastID, anyCreated, nil
 }
 
-func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ical.Event) (eventID string, created bool, err error) {
+func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ical.Event, zones []*ical.Component) (eventID string, created bool, err error) {
 
 	uid := ""
 	if p := event.Props.Get("UID"); p != nil {
@@ -222,7 +224,7 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 
 	// Only after the write lands. Mailing people about an event Proton then
 	// refused would be worse than not mailing them at all.
-	announce(ctx, conn, keys, event, newGuests(event, existing, keys.Email), data.RemovedAttendeeAddresses)
+	announce(ctx, conn, keys, event, zones, newGuests(event, existing, keys.Email), data.RemovedAttendeeAddresses)
 
 	return id, existing == nil, nil
 }
@@ -233,7 +235,7 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 // The event is written by this point. A mail server having a bad afternoon is
 // not a reason to tell a CalDAV client that its PUT failed, when the thing it
 // asked for has already happened — it would retry, and write the event again.
-func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, invited, dropped []string) {
+func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, zones []*ical.Component, invited, dropped []string) {
 	for _, group := range []struct {
 		method    string
 		addresses []string
@@ -241,7 +243,7 @@ func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys,
 		{methodRequest, invited},
 		{methodCancel, dropped},
 	} {
-		if err := tellGuests(ctx, conn, keys, event, group.method, group.addresses); err != nil {
+		if err := tellGuests(ctx, conn, keys, event, zones, group.method, group.addresses); err != nil {
 			fmt.Fprintf(os.Stderr, "carbonate: the event was saved, but %s could not be told: %v\n", strings.Join(group.addresses, ", "), err)
 		}
 	}
@@ -409,6 +411,25 @@ func parseEvents(ics string) ([]*ical.Event, error) {
 	}
 
 	return append(series, exceptions...), nil
+}
+
+// zonesOf returns the time zones an iCalendar object defines, which Proton has
+// no use for but the guests' mail does.
+func zonesOf(ics string) []*ical.Component {
+	cal, err := ical.NewDecoder(strings.NewReader(ics)).Decode()
+	if err != nil {
+		return nil
+	}
+
+	var out []*ical.Component
+
+	for _, child := range cal.Children {
+		if child.Name == ical.CompTimezone {
+			out = append(out, child)
+		}
+	}
+
+	return out
 }
 
 // parseEvent extracts a single VEVENT, for callers that handle only one.
