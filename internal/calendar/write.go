@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -188,6 +189,8 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 		return "", false, err
 	}
 
+	updated := updatedGuests(event, existing, keys, time.Now())
+
 	if err := normaliseSequence(event, existing, series); err != nil {
 		return "", false, err
 	}
@@ -224,7 +227,7 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 
 	// Only after the write lands. Mailing people about an event Proton then
 	// refused would be worse than not mailing them at all.
-	announce(ctx, conn, keys, event, zones, newGuests(event, existing, keys.Email), data.RemovedAttendeeAddresses)
+	announce(ctx, conn, keys, event, zones, newGuests(event, existing, keys.Email), updated, data.RemovedAttendeeAddresses)
 
 	return id, existing == nil, nil
 }
@@ -235,16 +238,17 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 // The event is written by this point. A mail server having a bad afternoon is
 // not a reason to tell a CalDAV client that its PUT failed, when the thing it
 // asked for has already happened — it would retry, and write the event again.
-func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, zones []*ical.Component, invited, dropped []string) {
+func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, zones []*ical.Component, invited, updated, dropped []string) {
 	for _, group := range []struct {
 		method    string
 		addresses []string
 	}{
 		{methodRequest, invited},
+		{methodUpdate, updated},
 		{methodCancel, dropped},
 	} {
 		if err := tellGuests(ctx, conn, keys, event, zones, group.method, group.addresses); err != nil {
-			fmt.Fprintf(os.Stderr, "carbonate: the event was saved, but %s could not be told: %v\n", strings.Join(group.addresses, ", "), err)
+			fmt.Fprintf(os.Stderr, "carbonate: the event was written, but %s could not be told: %v\n", strings.Join(group.addresses, ", "), err)
 		}
 	}
 }
@@ -262,24 +266,39 @@ func Delete(ctx context.Context, conn *proton.Conn, calendarID, uid string) (boo
 		return false, err
 	}
 
-	deleted := false
+	events = slices.DeleteFunc(events, func(event rawEvent) bool { return event.UID != uid })
+
+	// Read before it is gone, and sent only once it is.
+	var off []cancellation
+	if TellsGuests() {
+		off = cancellations(events, keys, time.Now())
+	}
 
 	// Every component sharing the UID goes, exceptions included. They are one
 	// resource to a client, and an exception left behind is an occurrence of
 	// a series that no longer exists.
 	for i := range events {
-		if events[i].UID != uid {
-			continue
-		}
-
 		if _, err := sync(ctx, conn, calendarID, keys.MemberID, deleteEntry{ID: events[i].ID}, false); err != nil {
 			return false, err
 		}
-
-		deleted = true
 	}
 
-	return deleted, nil
+	if len(off) > 0 {
+		moved, err := inAnotherCalendar(ctx, conn, calendarID, uid)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "carbonate: %v\n", err)
+		}
+
+		if moved {
+			off = nil
+		}
+	}
+
+	for _, meeting := range off {
+		announce(ctx, conn, keys, meeting.event, nil, nil, nil, meeting.guests)
+	}
+
+	return len(events) > 0, nil
 }
 
 const (
