@@ -182,6 +182,10 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 		return "", false, err
 	}
 
+	if err := checkInvitation(event, existing, series, keys); err != nil {
+		return "", false, err
+	}
+
 	if err := normaliseSequence(event, existing, series); err != nil {
 		return "", false, err
 	}
@@ -198,6 +202,10 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 		if err != nil || followsDefaults(data.Notifications, d.of(existing)) {
 			data.Notifications = nil
 		}
+	}
+
+	if isInvitation(existing) {
+		return existing.ID, false, putReminders(ctx, conn, calendarID, existing, data.Notifications)
 	}
 
 	var entry any
@@ -762,7 +770,8 @@ func recurrenceIDOf(event *ical.Event) int64 {
 }
 
 // ensureOrganizer names us as organiser when the event invites people and the
-// client did not say who is hosting.
+// client did not say who is hosting, or said it is another address of ours:
+// the invitation leaves from the calendar's own address, and answers go there.
 //
 // Proton refuses such an event outright — "Shared event has attendees but does
 // not have an organizer" — and a client that omits it would otherwise get an
@@ -773,7 +782,7 @@ func ensureOrganizer(event *ical.Event, email string) {
 		return
 	}
 
-	if p := event.Props.Get("ORGANIZER"); p != nil && strings.TrimSpace(p.Value) != "" {
+	if p := event.Props.Get("ORGANIZER"); p != nil && canonicalAddress(p.Value) == canonicalAddress(email) {
 		return
 	}
 

@@ -703,6 +703,10 @@ func (b *Backend) PutCalendarObject(ctx context.Context, p string, cal *ical.Cal
 	}
 
 	_, created, err := b.store.Put(ctx, id, buf.String())
+	if errors.Is(err, calendar.ErrNotOrganizer) {
+		return nil, webdav.NewHTTPError(http.StatusForbidden, err)
+	}
+
 	if err != nil {
 		return nil, err
 	}
