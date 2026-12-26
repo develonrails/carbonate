@@ -460,9 +460,9 @@ follows is read from [protoxide](https://github.com/mathewcsims/protoxide)
 code, but the table itself is protoxide's work.
 
 **Verified:** create, update and delete all round-trip against a live account
-and show up correctly in the Proton web app. On update, a client sending
-`SEQUENCE:0` had it rewritten to `SEQUENCE:1`; without that the edit would have
-been discarded in silence.
+and show up correctly in the Proton web app. On update to another time, a
+client sending `SEQUENCE:0` had it rewritten to `SEQUENCE:1`; without that
+Proton refuses the edit.
 
 Key packets are **reused on update**, not regenerated: re-keying an event on
 every edit would churn the copy each attendee holds. A new key packet is only
@@ -683,15 +683,25 @@ not need it.
 without learning who was invited, and naming our storage in a guest's mail
 client serves nobody.
 
-**Only a change to the guest list is announced.** A newly invited guest gets a
-REQUEST and a dropped one gets a CANCEL. A CalDAV client re-PUTs an unchanged
-event as a matter of course, and `SEQUENCE` cannot tell that apart from a real
-edit, since carbonate forces it to increase on every write. Mailing on every
-PUT would make carbonate a nuisance to people who never installed it.
+**Only what a guest can see is announced.** A CalDAV client re-PUTs an
+unchanged event as a matter of course, and mailing everyone each time would be
+a nuisance. So the event is compared with the one Proton holds, as Proton's web
+client does:
 
-The cost is that a guest is not told when the *time* changes. Fixing that needs
-a way to tell a material edit from a re-PUT, which the stored event does not
-currently provide.
+| The write | Who is mailed |
+|---|---|
+| A guest added | That guest gets a REQUEST |
+| A guest dropped | That guest gets a CANCEL |
+| Another time, rule, title, place or description, or an occurrence skipped | Every guest who stays gets a REQUEST |
+| The event deleted | Every guest gets a CANCEL |
+| A reminder, a colour, or nothing at all | Nobody |
+
+Another time or rule also sets the answers back to unanswered, because they
+were about the old one. Anything else keeps the answers Proton has rather than
+the ones the client sends, which may be older.
+
+Nobody is mailed about a meeting that is over, nor when it is deleted from one
+calendar and still in another: that is how a client moves it.
 
 Sending happens after the write lands, and a failure is reported rather than
 returned: the event is saved by then, and telling a client its PUT failed would
@@ -700,19 +710,22 @@ have it retry and write again.
 `CARBONATE_NO_INVITATIONS=1` turns the mail off. It is a side effect a CalDAV
 client never asked for, reaching people who are not the user.
 
-Still not implemented: a cancellation when the whole event is deleted. `Delete`
-does not decrypt the events it removes, so it does not know who to tell.
+A cancellation is written in UTC and without the rule. A client defines the
+time zones an event names when it saves one, and Proton does not keep them.
 
 ### Three ways Proton rejects a write
 
-Each of these is a comment in protoxide's source, meaning someone lost an
-afternoon to it:
+Most of these are comments in protoxide's source, meaning someone lost an
+afternoon to them:
 
-1. **`SEQUENCE` must strictly increase** on an update, or Proton *silently*
-   drops the edit. Clients do not reliably bump it, so the bridge has to force
-   `old + 1`. The stored value is readable without the calendar key, since
-   Proton keeps `SEQUENCE` in the signed — and therefore cleartext — shared
-   card.
+1. **`SEQUENCE` must increase when the start, the end or the rule changes**, or
+   Proton refuses the edit with code **2000**. Clients do not reliably bump it,
+   so the bridge has to force `old + 1`. It must *not* increase for anything
+   else: a guest's answer names the `SEQUENCE` they were sent, and Proton
+   ignores one that is older than the event's. An exception may not have a
+   lower one than its series either, with code **2001**. The stored value is
+   readable without the calendar key, since Proton keeps `SEQUENCE` in the
+   signed — and therefore cleartext — shared card.
 2. **`SEQUENCE` must be emitted bare** — `SEQUENCE:0`. Encoding it as
    `SEQUENCE;VALUE=TEXT:0`, which go-ical's `SetText` does, earns a 500.
 3. **Sign with the member's own address key.** Defaulting to the first key in

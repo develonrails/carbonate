@@ -21,6 +21,7 @@ import (
 	"golang.org/x/net/webdav"
 
 	"github.com/develonrails/carbonate/internal/caldav"
+	"github.com/develonrails/carbonate/internal/calendar"
 	"github.com/develonrails/carbonate/internal/carddav"
 	"github.com/develonrails/carbonate/internal/drive"
 	"github.com/develonrails/carbonate/internal/proton"
@@ -106,6 +107,11 @@ func Serve(ctx context.Context, conn *proton.Conn, opts Options) error {
 				fmt.Fprintf(out, "carbonate: %v\n", err)
 			}
 		}
+
+		if calendar.TellsGuests() {
+			calendars.Schedule(func(ctx context.Context) ([]string, error) { return calendar.Addresses(ctx, conn) })
+		}
+
 		addressBook := carddav.New(carddav.NewStore(conn, activity))
 
 		go calendars.Watch(ctx, opts.Watch, activity, opts.CalendarsOn)

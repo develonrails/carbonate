@@ -507,6 +507,10 @@ type CalendarKeys struct {
 	// event with attendees to name an organiser, and this is ours.
 	Email string
 
+	// Addresses are all of the account's, any of which a client may take for
+	// ours.
+	Addresses []string
+
 	// CalKR decrypts and encrypts event content.
 	CalKR *crypto.KeyRing
 
@@ -572,7 +576,12 @@ func (c *Conn) CalendarKeys(ctx context.Context, calendarID string) (*CalendarKe
 		return nil, fmt.Errorf("unlocking calendar keys: %w", err)
 	}
 
-	return &CalendarKeys{MemberID: member.ID, Email: addr.Email, CalKR: calKR, AddrKR: addrKR}, nil
+	own := make([]string, 0, len(addresses))
+	for _, a := range addresses {
+		own = append(own, a.Email)
+	}
+
+	return &CalendarKeys{MemberID: member.ID, Email: addr.Email, Addresses: own, CalKR: calKR, AddrKR: addrKR}, nil
 }
 
 // OnClose registers work to run when the connection is closed, so that a

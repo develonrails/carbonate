@@ -197,7 +197,7 @@ func TestPickAlwaysCarriesIdentity(t *testing.T) {
 func TestNormaliseSequenceEmitsBareValue(t *testing.T) {
 	event := parse(t, fullEvent)
 
-	if err := normaliseSequence(event, nil); err != nil {
+	if err := normaliseSequence(event, nil, nil); err != nil {
 		t.Fatalf("normaliseSequence: %v", err)
 	}
 
@@ -215,7 +215,7 @@ func TestNormaliseSequenceEmitsBareValue(t *testing.T) {
 func TestNormaliseSequencePreservesExistingValue(t *testing.T) {
 	event := parse(t, strings.Replace(fullEvent, "UID:test@carbonate.local", "UID:test@carbonate.local\nSEQUENCE:7", 1))
 
-	if err := normaliseSequence(event, nil); err != nil {
+	if err := normaliseSequence(event, nil, nil); err != nil {
 		t.Fatalf("normaliseSequence: %v", err)
 	}
 
@@ -224,8 +224,8 @@ func TestNormaliseSequencePreservesExistingValue(t *testing.T) {
 	}
 }
 
-// Proton silently discards an update whose SEQUENCE does not increase, so a
-// client that never bumps it would see its edits vanish without an error.
+// Proton refuses new times whose SEQUENCE does not increase, so the edits of a
+// client that never bumps it would be refused.
 func TestNormaliseSequenceOutrunsStoredValue(t *testing.T) {
 	stored := &rawEvent{CalendarEvent: api.CalendarEvent{
 		SharedEvents: []api.CalendarEventPart{{
@@ -237,7 +237,7 @@ func TestNormaliseSequenceOutrunsStoredValue(t *testing.T) {
 	// The client sends SEQUENCE:0, as many do on every edit.
 	event := parse(t, fullEvent)
 
-	if err := normaliseSequence(event, stored); err != nil {
+	if err := normaliseSequence(event, stored, nil); err != nil {
 		t.Fatalf("normaliseSequence: %v", err)
 	}
 
@@ -257,12 +257,64 @@ func TestNormaliseSequenceKeepsHigherClientValue(t *testing.T) {
 
 	event := parse(t, strings.Replace(fullEvent, "UID:test@carbonate.local", "UID:test@carbonate.local\nSEQUENCE:9", 1))
 
-	if err := normaliseSequence(event, stored); err != nil {
+	if err := normaliseSequence(event, stored, nil); err != nil {
 		t.Fatalf("normaliseSequence: %v", err)
 	}
 
 	if p := event.Props.Get("SEQUENCE"); p == nil || p.Value != "9" {
 		t.Errorf("SEQUENCE = %v, want 9", p)
+	}
+}
+
+// A guest's answer names the SEQUENCE they were sent, and Proton ignores one
+// that is older than the event's. So it may only move when the times do. An
+// exception that is behind its series is refused.
+func TestSequenceFollowsTheTimes(t *testing.T) {
+	const alarm = "BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT5M\nEND:VALARM\nEND:VEVENT"
+
+	const event = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//carbonate//test//EN
+BEGIN:VEVENT
+UID:meeting@example.com
+DTSTAMP:20260914T180000Z
+DTSTART;TZID=Europe/Copenhagen:20260916T110000
+DTEND;TZID=Europe/Copenhagen:20260916T120000
+SEQUENCE:3
+SUMMARY:Standup
+END:VEVENT
+END:VCALENDAR
+`
+
+	at := func(sequence string) *rawEvent {
+		return &rawEvent{CalendarEvent: api.CalendarEvent{SharedEvents: []api.CalendarEventPart{{
+			Type: api.CalendarEventTypeSigned,
+			Data: strings.Replace(event, "SEQUENCE:3", "SEQUENCE:"+sequence, 1),
+		}}}}
+	}
+
+	for name, test := range map[string]struct {
+		old, new         string
+		existing, series *rawEvent
+		want             string
+	}{
+		"a reminder":                    {"END:VEVENT", alarm, at("3"), at("3"), "3"},
+		"a title, raised by the client": {"SEQUENCE:3\nSUMMARY:Standup", "SEQUENCE:9\nSUMMARY:Planning", at("3"), at("3"), "3"},
+		"the same time in another zone": {"DTSTART;TZID=Europe/Copenhagen:20260916T110000", "DTSTART:20260916T090000Z", at("3"), at("3"), "3"},
+		"another time":                  {"20260916T110000", "20260916T100000", at("3"), at("3"), "4"},
+		"it repeats":                    {"SEQUENCE:3", "RRULE:FREQ=DAILY\nSEQUENCE:0", at("3"), at("3"), "4"},
+		"a new exception":               {"SEQUENCE:3", "SEQUENCE:0", nil, at("6"), "6"},
+		"an exception as it was":        {"", "", at("3"), at("6"), "6"},
+	} {
+		sent := parse(t, strings.Replace(event, test.old, test.new, 1))
+
+		if err := normaliseSequence(sent, test.existing, test.series); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		if got := sent.Props.Get("SEQUENCE").Value; got != test.want {
+			t.Errorf("%s: SEQUENCE %s, want %s", name, got, test.want)
+		}
 	}
 }
 

@@ -125,8 +125,9 @@ Drive (`carbonate auth -drive`) works on any plan.
 
 Inviting someone to an event mails them, because at Proton that is what an
 invitation is — the event alone is invisible to anyone who does not already
-know it is there. Only a change to the guest list is announced, so re-syncing a
-calendar does not mail anybody.
+know it is there. Guests also hear when you change something they can see, such
+as the time or the place, and when you remove them or delete the event. Nobody
+is mailed about a reminder, or because a calendar is synced again.
 
 ## Watching what the bridge is doing
 

@@ -1,11 +1,17 @@
 package calendar
 
 import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/emersion/go-ical"
+
+	"github.com/develonrails/carbonate/internal/proton"
 )
 
 // Proton does not keep reminders in an iCalendar part. They travel as a
@@ -34,6 +40,11 @@ func alarmsOf(event *ical.Event) []notification {
 
 	for _, child := range event.Children {
 		if !strings.EqualFold(child.Name, ical.CompAlarm) {
+			continue
+		}
+
+		// How Apple's apps say "no alert": an alarm in 1976 that does nothing.
+		if action := child.Props.Get("ACTION"); action != nil && strings.EqualFold(strings.TrimSpace(action.Value), "NONE") {
 			continue
 		}
 
@@ -156,6 +167,90 @@ func durationString(minutes int) string {
 	}
 
 	return out
+}
+
+// defaults are the reminders of an event that has none of its own.
+type defaults struct {
+	DefaultPartDayNotifications []notification
+	DefaultFullDayNotifications []notification
+}
+
+// of returns the defaults that apply to an event.
+func (d defaults) of(event *rawEvent) []notification {
+	if event.FullDay {
+		return d.DefaultFullDayNotifications
+	}
+
+	return d.DefaultPartDayNotifications
+}
+
+func fetchDefaults(ctx context.Context, conn *proton.Conn, calendarID string) (defaults, error) {
+	var res struct{ CalendarSettings defaults }
+
+	if err := conn.Get(ctx, "/calendar/v1/"+calendarID+"/settings", &res); err != nil {
+		return defaults{}, fmt.Errorf("fetching the default reminders: %w", err)
+	}
+
+	return res.CalendarSettings, nil
+}
+
+// applyDefaults fills in the reminders of events that follow the calendar's
+// defaults, which Proton marks with null. An empty list is not the same: it
+// is an event whose reminders were all removed.
+//
+// A client knows nothing of Proton's defaults, so it has to be told what they
+// come to, or the event never alerts anyone there. Not knowing them costs the
+// reminders and not the calendar.
+func applyDefaults(ctx context.Context, conn *proton.Conn, calendarID string, events []rawEvent) {
+	if !slices.ContainsFunc(events, func(e rawEvent) bool { return e.Notifications == nil }) {
+		return
+	}
+
+	d, err := fetchDefaults(ctx, conn, calendarID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "carbonate: events on the default reminders are served without any: %v\n", err)
+
+		return
+	}
+
+	for i := range events {
+		if events[i].Notifications == nil {
+			events[i].Notifications = d.of(&events[i])
+		}
+	}
+}
+
+// followsDefaults reports whether reminders a client sent back are still the
+// defaults it was served. Only those for the device count: a client may drop
+// the ones that send mail, which it can do nothing with.
+func followsDefaults(sent, served []notification) bool {
+	a, ok := deviceOffsets(sent)
+	b, okServed := deviceOffsets(served)
+
+	return ok && okServed && slices.Equal(a, b)
+}
+
+// deviceOffsets returns when the device is alerted, relative to the start of
+// the event. Two spellings of one duration count as the same.
+func deviceOffsets(notifications []notification) ([]time.Duration, bool) {
+	var out []time.Duration
+
+	for _, n := range notifications {
+		if n.Type != notifyDevice {
+			continue
+		}
+
+		offset, err := (&ical.Prop{Name: "TRIGGER", Value: n.Trigger, Params: ical.Params{}}).Duration()
+		if err != nil {
+			return nil, false
+		}
+
+		out = append(out, offset)
+	}
+
+	slices.Sort(out)
+
+	return out, true
 }
 
 // notificationType maps an iCalendar alarm action onto Proton's kinds.

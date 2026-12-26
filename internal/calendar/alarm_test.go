@@ -1,6 +1,7 @@
 package calendar
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -187,5 +188,65 @@ func TestUnplaceableAbsoluteTriggerIsDropped(t *testing.T) {
 
 	if got := alarmsOf(parse(t, ics)); len(got) != 0 {
 		t.Errorf("alarms = %+v, want none", got)
+	}
+}
+
+// Removing the alert in Apple's apps sends an alarm in 1976 that does
+// nothing, which must not become a reminder decades early.
+func TestAppleNoAlertIsNoReminder(t *testing.T) {
+	none := strings.Replace(withAlarm, "ACTION:DISPLAY\nTRIGGER:-PT15M", "ACTION:NONE\nTRIGGER;VALUE=DATE-TIME:19760401T005545Z", 1)
+
+	if got := alarmsOf(parse(t, none)); len(got) != 0 {
+		t.Errorf("alarms = %v, want none", got)
+	}
+}
+
+// Null and an empty list mean different things, and both have to survive the
+// decoding.
+func TestDefaultRemindersFollowTheEvent(t *testing.T) {
+	var events []rawEvent
+	if err := json.Unmarshal([]byte(`[
+		{"Notifications": null, "FullDay": 0},
+		{"Notifications": null, "FullDay": 1},
+		{"Notifications": [], "FullDay": 0}
+	]`), &events); err != nil {
+		t.Fatal(err)
+	}
+
+	d := defaults{
+		DefaultPartDayNotifications: []notification{{Type: notifyDevice, Trigger: "-PT15M"}},
+		DefaultFullDayNotifications: []notification{{Type: notifyDevice, Trigger: "-PT15H"}},
+	}
+
+	if events[0].Notifications != nil || events[2].Notifications == nil {
+		t.Fatal("null and an empty list were not told apart")
+	}
+
+	if got := d.of(&events[0]); got[0].Trigger != "-PT15M" {
+		t.Errorf("timed event: %v", got)
+	}
+
+	if got := d.of(&events[1]); got[0].Trigger != "-PT15H" {
+		t.Errorf("all-day event: %v", got)
+	}
+}
+
+func TestFollowsDefaults(t *testing.T) {
+	served := []notification{{Type: notifyDevice, Trigger: "-P1D"}, {Type: notifyEmail, Trigger: "-PT15M"}}
+
+	for name, test := range map[string]struct {
+		sent []notification
+		want bool
+	}{
+		"unchanged":               {served, true},
+		"spelled differently":     {[]notification{{Type: notifyDevice, Trigger: "-PT24H"}}, true},
+		"moved":                   {[]notification{{Type: notifyDevice, Trigger: "-PT1H"}}, false},
+		"one added":               {[]notification{{Type: notifyDevice, Trigger: "-P1D"}, {Type: notifyDevice, Trigger: "-PT5M"}}, false},
+		"all removed":             {nil, false},
+		"one that cannot be read": {[]notification{{Type: notifyDevice, Trigger: "soon"}}, false},
+	} {
+		if got := followsDefaults(test.sent, served); got != test.want {
+			t.Errorf("%s: %v, want %v", name, got, test.want)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,7 +64,8 @@ type eventData struct {
 
 	// Notifications is always sent, never omitted: on an update, leaving it
 	// out would keep whatever reminders were there before, so removing the
-	// last alarm would silently fail.
+	// last alarm would silently fail. An empty list is no reminders, and nil,
+	// sent as null, is the calendar's defaults.
 	Notifications []notification `json:"Notifications"`
 	Permissions   int            `json:",omitempty"`
 	IsOrganizer   int            `json:",omitempty"`
@@ -141,6 +143,8 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 		return "", false, err
 	}
 
+	zones := zonesOf(ics)
+
 	// A recurring event and its exceptions arrive together, sharing a UID and
 	// told apart by which occurrence each replaces (RFC 4791 §4.1). The
 	// series is written first, so that an exception never lands before the
@@ -149,7 +153,7 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 	var anyCreated bool
 
 	for _, event := range events {
-		id, wasCreated, err := putOne(ctx, conn, calendarID, event)
+		id, wasCreated, err := putOne(ctx, conn, calendarID, event, zones)
 		if err != nil {
 			return "", false, err
 		}
@@ -160,7 +164,7 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 	return lastID, anyCreated, nil
 }
 
-func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ical.Event) (eventID string, created bool, err error) {
+func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ical.Event, zones []*ical.Component) (eventID string, created bool, err error) {
 
 	uid := ""
 	if p := event.Props.Get("UID"); p != nil {
@@ -176,14 +180,37 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 		return "", false, err
 	}
 
-	existing, err := findEvent(ctx, conn, calendarID, uid, recurrenceIDOf(event))
+	existing, series, err := findEvent(ctx, conn, calendarID, uid, recurrenceIDOf(event))
 	if err != nil {
+		return "", false, err
+	}
+
+	if err := checkInvitation(event, existing, series, keys); err != nil {
+		return "", false, err
+	}
+
+	updated := updatedGuests(event, existing, keys, time.Now())
+
+	if err := normaliseSequence(event, existing, series); err != nil {
 		return "", false, err
 	}
 
 	data, err := buildEvent(ctx, event, keys, existing, conn.PublicKeyRing)
 	if err != nil {
 		return "", false, err
+	}
+
+	// An event on the calendar's default reminders stays on them unless the
+	// client changed what it was served, or that cannot be told.
+	if existing != nil && existing.Notifications == nil {
+		d, err := fetchDefaults(ctx, conn, calendarID)
+		if err != nil || followsDefaults(data.Notifications, d.of(existing)) {
+			data.Notifications = nil
+		}
+	}
+
+	if isInvitation(existing) {
+		return existing.ID, false, putReminders(ctx, conn, calendarID, existing, data.Notifications)
 	}
 
 	var entry any
@@ -200,7 +227,7 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 
 	// Only after the write lands. Mailing people about an event Proton then
 	// refused would be worse than not mailing them at all.
-	announce(ctx, conn, keys, event, newGuests(event, existing, keys.Email), data.RemovedAttendeeAddresses)
+	announce(ctx, conn, keys, event, zones, newGuests(event, existing, keys.Email), updated, data.RemovedAttendeeAddresses)
 
 	return id, existing == nil, nil
 }
@@ -211,16 +238,17 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 // The event is written by this point. A mail server having a bad afternoon is
 // not a reason to tell a CalDAV client that its PUT failed, when the thing it
 // asked for has already happened — it would retry, and write the event again.
-func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, invited, dropped []string) {
+func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, zones []*ical.Component, invited, updated, dropped []string) {
 	for _, group := range []struct {
 		method    string
 		addresses []string
 	}{
 		{methodRequest, invited},
+		{methodUpdate, updated},
 		{methodCancel, dropped},
 	} {
-		if err := tellGuests(ctx, conn, keys, event, group.method, group.addresses); err != nil {
-			fmt.Fprintf(os.Stderr, "carbonate: the event was saved, but %s could not be told: %v\n", strings.Join(group.addresses, ", "), err)
+		if err := tellGuests(ctx, conn, keys, event, zones, group.method, group.addresses); err != nil {
+			fmt.Fprintf(os.Stderr, "carbonate: the event was written, but %s could not be told: %v\n", strings.Join(group.addresses, ", "), err)
 		}
 	}
 }
@@ -238,24 +266,39 @@ func Delete(ctx context.Context, conn *proton.Conn, calendarID, uid string) (boo
 		return false, err
 	}
 
-	deleted := false
+	events = slices.DeleteFunc(events, func(event rawEvent) bool { return event.UID != uid })
+
+	// Read before it is gone, and sent only once it is.
+	var off []cancellation
+	if TellsGuests() {
+		off = cancellations(events, keys, time.Now())
+	}
 
 	// Every component sharing the UID goes, exceptions included. They are one
 	// resource to a client, and an exception left behind is an occurrence of
 	// a series that no longer exists.
 	for i := range events {
-		if events[i].UID != uid {
-			continue
-		}
-
 		if _, err := sync(ctx, conn, calendarID, keys.MemberID, deleteEntry{ID: events[i].ID}, false); err != nil {
 			return false, err
 		}
-
-		deleted = true
 	}
 
-	return deleted, nil
+	if len(off) > 0 {
+		moved, err := inAnotherCalendar(ctx, conn, calendarID, uid)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "carbonate: %v\n", err)
+		}
+
+		if moved {
+			off = nil
+		}
+	}
+
+	for _, meeting := range off {
+		announce(ctx, conn, keys, meeting.event, nil, nil, nil, meeting.guests)
+	}
+
+	return len(events) > 0, nil
 }
 
 const (
@@ -328,24 +371,32 @@ func sync(ctx context.Context, conn *proton.Conn, calendarID, memberID string, e
 }
 
 // findEvent locates an event by UID and, for an exception to a recurring
-// series, by which occurrence it replaces.
+// series, by which occurrence it replaces. It returns the series as well.
 //
 // Matching on UID alone conflates a series with its exceptions: they share a
 // UID by design, so a write meant for one occurrence would rewrite the whole
 // series instead — which Proton refuses, since an event cannot be both.
-func findEvent(ctx context.Context, conn *proton.Conn, calendarID, uid string, recurrenceID int64) (*rawEvent, error) {
+func findEvent(ctx context.Context, conn *proton.Conn, calendarID, uid string, recurrenceID int64) (event, series *rawEvent, err error) {
 	events, err := fetchAll(ctx, conn, calendarID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for i := range events {
-		if events[i].UID == uid && events[i].RecurrenceID == recurrenceID {
-			return &events[i], nil
+		if events[i].UID != uid {
+			continue
+		}
+
+		if events[i].RecurrenceID == recurrenceID {
+			event = &events[i]
+		}
+
+		if events[i].RecurrenceID == 0 {
+			series = &events[i]
 		}
 	}
 
-	return nil, nil
+	return event, series, nil
 }
 
 // parseEvents extracts the components of an iCalendar object, series first.
@@ -381,6 +432,25 @@ func parseEvents(ics string) ([]*ical.Event, error) {
 	return append(series, exceptions...), nil
 }
 
+// zonesOf returns the time zones an iCalendar object defines, which Proton has
+// no use for but the guests' mail does.
+func zonesOf(ics string) []*ical.Component {
+	cal, err := ical.NewDecoder(strings.NewReader(ics)).Decode()
+	if err != nil {
+		return nil
+	}
+
+	var out []*ical.Component
+
+	for _, child := range cal.Children {
+		if child.Name == ical.CompTimezone {
+			out = append(out, child)
+		}
+	}
+
+	return out
+}
+
 // parseEvent extracts a single VEVENT, for callers that handle only one.
 func parseEvent(ics string) (*ical.Event, error) {
 	events, err := parseEvents(ics)
@@ -404,10 +474,6 @@ func parseEvent(ics string) (*ical.Event, error) {
 type addressKeys func(ctx context.Context, address string) (*crypto.KeyRing, error)
 
 func buildEvent(ctx context.Context, event *ical.Event, keys *proton.CalendarKeys, existing *rawEvent, lookup addressKeys) (*eventData, error) {
-	if err := normaliseSequence(event, existing); err != nil {
-		return nil, err
-	}
-
 	ensureOrganizer(event, keys.Email)
 	ensureStamp(event)
 
@@ -744,7 +810,8 @@ func recurrenceIDOf(event *ical.Event) int64 {
 }
 
 // ensureOrganizer names us as organiser when the event invites people and the
-// client did not say who is hosting.
+// client did not say who is hosting, or said it is another address of ours:
+// the invitation leaves from the calendar's own address, and answers go there.
 //
 // Proton refuses such an event outright — "Shared event has attendees but does
 // not have an organizer" — and a client that omits it would otherwise get an
@@ -755,7 +822,7 @@ func ensureOrganizer(event *ical.Event, email string) {
 		return
 	}
 
-	if p := event.Props.Get("ORGANIZER"); p != nil && strings.TrimSpace(p.Value) != "" {
+	if p := event.Props.Get("ORGANIZER"); p != nil && canonicalAddress(p.Value) == canonicalAddress(email) {
 		return
 	}
 
@@ -1063,14 +1130,20 @@ func unknownProps(event *ical.Event, known []string) []string {
 	return out
 }
 
-// normaliseSequence makes sure SEQUENCE is present, plainly encoded, and — on
-// an update — strictly greater than the stored event's.
+// normaliseSequence makes sure SEQUENCE is present, plainly encoded, and goes
+// up when the times of an event do change, and only then.
 //
-// Proton *silently* drops an edit whose SEQUENCE does not increase: no error,
-// no changed event. Clients do not reliably bump it, so carbonate must. And
-// the value has to be bare, because "SEQUENCE;VALUE=TEXT:1", which go-ical's
+// It says which times a guest answered to. Proton refuses new ones under the
+// old number, and ignores an answer that carries an older number than the
+// event has. Raising it for a new title or reminder would therefore lose every
+// answer still to come, so it stays, whatever the client makes of it. Proton's
+// web client does the same.
+//
+// An exception may not be behind its series, which Proton refuses as well.
+//
+// The value has to be bare, because "SEQUENCE;VALUE=TEXT:1", which go-ical's
 // SetText produces, earns a 500.
-func normaliseSequence(event *ical.Event, existing *rawEvent) error {
+func normaliseSequence(event *ical.Event, existing, series *rawEvent) error {
 	next := 0
 
 	if p := event.Props.Get("SEQUENCE"); p != nil {
@@ -1085,14 +1158,46 @@ func normaliseSequence(event *ical.Event, existing *rawEvent) error {
 			return err
 		}
 
-		if current+1 > next {
-			next = current + 1
+		if sameTimes(event, signedEvent(existing)) {
+			next = current
+		} else {
+			next = max(next, current+1)
 		}
 	}
 
-	event.Props.Set(&ical.Prop{Name: "SEQUENCE", Value: strconv.Itoa(next)})
+	if series != nil {
+		least, err := storedSequence(series)
+		if err != nil {
+			return err
+		}
+
+		next = max(next, least)
+	}
+
+	setSequence(event, next)
 
 	return nil
+}
+
+func setSequence(event *ical.Event, n int) {
+	event.Props.Set(&ical.Prop{Name: "SEQUENCE", Value: strconv.Itoa(n)})
+}
+
+// signedEvent returns the part of a stored event that holds its times, which is
+// signed but not encrypted. An empty event stands in for one that is not there
+// or cannot be read.
+func signedEvent(existing *rawEvent) *ical.Event {
+	for _, part := range existing.SharedEvents {
+		if part.Type&api.CalendarEventTypeEncrypted != 0 || part.Data == "" {
+			continue
+		}
+
+		if event, err := parseEvent(part.Data); err == nil {
+			return event
+		}
+	}
+
+	return ical.NewEvent()
 }
 
 // storedSequence reads SEQUENCE from the stored event.

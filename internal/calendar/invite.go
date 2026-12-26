@@ -7,6 +7,7 @@ import (
 	"net/mail"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ProtonMail/gluon/rfc822"
 	api "github.com/ProtonMail/go-proton-api"
@@ -18,9 +19,13 @@ import (
 
 // iTIP methods, as RFC 5546 names them. carbonate sends only these two: an
 // invitation, and word that it is off.
+//
+// Word that a meeting changed is a request as well, and is named apart only
+// until it is sent, for its wording.
 const (
 	methodRequest = "REQUEST"
 	methodCancel  = "CANCEL"
+	methodUpdate  = "UPDATE"
 )
 
 // calendarMIMEType is what marks the attachment as scheduling rather than an
@@ -37,6 +42,39 @@ func calendarMIMEType(method string) rfc822.MIMEType {
 // nobody has to choose between carbonate and their guests' inboxes.
 const noInvitations = "CARBONATE_NO_INVITATIONS"
 
+// TellsGuests reports whether guests are mailed about events that are saved.
+func TellsGuests() bool {
+	return os.Getenv(noInvitations) == ""
+}
+
+// Addresses returns the account's own addresses, starting with the one that
+// invitations are sent from.
+func Addresses(ctx context.Context, conn *proton.Conn) ([]string, error) {
+	calendars, err := List(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(calendars) == 0 {
+		return nil, fmt.Errorf("the account has no calendar")
+	}
+
+	keys, err := conn.CalendarKeys(ctx, calendars[0].ID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := []string{keys.Email}
+
+	for _, address := range keys.Addresses {
+		if address != keys.Email {
+			out = append(out, address)
+		}
+	}
+
+	return out, nil
+}
+
 // tellGuests mails an iTIP message to the addresses given.
 //
 // At Proton an invitation is mail, so this is the only thing that actually
@@ -45,22 +83,28 @@ const noInvitations = "CARBONATE_NO_INVITATIONS"
 //
 // The message is sent from the calendar member's own address, because that is
 // who Proton lets us sign as and who the event names as organiser.
-func tellGuests(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, method string, addresses []string) error {
-	if len(addresses) == 0 || os.Getenv(noInvitations) != "" {
+func tellGuests(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, zones []*ical.Component, method string, addresses []string) error {
+	if len(addresses) == 0 || !TellsGuests() {
 		return nil
 	}
 
-	body, err := itip(event, method, keys.Email)
+	title, text := subject(event, method), invitationText(event, method)
+
+	if method == methodUpdate {
+		method = methodRequest
+	}
+
+	body, err := itip(event, method, keys.Email, zones...)
 	if err != nil {
 		return err
 	}
 
 	draft, err := conn.Client.CreateDraft(ctx, keys.AddrKR, api.CreateDraftReq{
 		Message: api.DraftTemplate{
-			Subject:  subject(event, method),
+			Subject:  title,
 			Sender:   &mail.Address{Address: keys.Email},
 			ToList:   recipients(addresses),
-			Body:     invitationText(event, method),
+			Body:     text,
 			MIMEType: rfc822.TextPlain,
 		},
 	})
@@ -92,7 +136,7 @@ func tellGuests(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKey
 		return fmt.Errorf("decrypting the attachment session key: %w", err)
 	}
 
-	req, err := packages(ctx, conn, keys, invitationText(event, method), addresses, map[string]*crypto.SessionKey{attachment.ID: attachmentKey})
+	req, err := packages(ctx, conn, keys, text, addresses, map[string]*crypto.SessionKey{attachment.ID: attachmentKey})
 	if err != nil {
 		return err
 	}
@@ -176,7 +220,12 @@ func recipients(addresses []string) []*mail.Address {
 // VEVENT with METHOD:REQUEST asks people to come, and with METHOD:CANCEL tells
 // them it is off. An organiser is required either way, so the calendar
 // member's address stands in when the client named nobody.
-func itip(event *ical.Event, method, organiser string) (string, error) {
+//
+// A time zone an event names has to be defined beside it (RFC 5545 §3.6.5).
+// The client defined it for us, and a guest's mail client may know no more
+// than we were told: without it, "11:00 in Copenhagen" can be read as any
+// 11:00.
+func itip(event *ical.Event, method, organiser string, zones ...*ical.Component) (string, error) {
 	out := ical.NewEvent()
 
 	for name, props := range event.Props {
@@ -212,6 +261,10 @@ func itip(event *ical.Event, method, organiser string) (string, error) {
 		out.Props.Set(&ical.Prop{Name: "ORGANIZER", Value: "mailto:" + organiser})
 	}
 
+	// Which of two messages is the newer is told by SEQUENCE and then by this,
+	// and not every change raises the first.
+	out.Props.Set(&ical.Prop{Name: "DTSTAMP", Value: utc(time.Now())})
+
 	// A cancellation that does not say the event is off leaves the guest
 	// looking at an invitation they have already been told to ignore.
 	if method == methodCancel {
@@ -222,7 +275,7 @@ func itip(event *ical.Event, method, organiser string) (string, error) {
 	cal.Props.SetText(ical.PropVersion, "2.0")
 	cal.Props.SetText(ical.PropProductID, "-//carbonate//EN")
 	cal.Props.Set(&ical.Prop{Name: "METHOD", Value: method})
-	cal.Children = append(cal.Children, out.Component)
+	cal.Children = append(append(cal.Children, zones...), out.Component)
 
 	var buf strings.Builder
 	if err := ical.NewEncoder(&buf).Encode(cal); err != nil {
@@ -243,21 +296,27 @@ func summaryOf(event *ical.Event) string {
 }
 
 func subject(event *ical.Event, method string) string {
-	if method == methodCancel {
+	switch method {
+	case methodCancel:
 		return "Cancelled: " + summaryOf(event)
+	case methodUpdate:
+		return "Updated invitation: " + summaryOf(event)
+	default:
+		return "Invitation: " + summaryOf(event)
 	}
-
-	return "Invitation: " + summaryOf(event)
 }
 
 // invitationText is what a mail client shows when it does not understand the
 // attachment. Clients that do understand it ignore this entirely.
 func invitationText(event *ical.Event, method string) string {
-	if method == methodCancel {
+	switch method {
+	case methodCancel:
 		return summaryOf(event) + " has been cancelled."
+	case methodUpdate:
+		return summaryOf(event) + " has changed."
+	default:
+		return "You have been invited to " + summaryOf(event) + "."
 	}
-
-	return "You have been invited to " + summaryOf(event) + "."
 }
 
 // newGuests names the attendees this write invites who were not invited
@@ -295,7 +354,12 @@ func newGuests(event *ical.Event, existing *rawEvent, self string) []string {
 	for i := range fields {
 		address := normaliseAddress(fields[i].Value)
 
-		if invited[attendeeToken(uid, fields[i].Value)] || address == normaliseAddress(self) || seen[address] {
+		token := fields[i].Params.Get("X-PM-TOKEN")
+		if token == "" {
+			token = attendeeToken(uid, fields[i].Value)
+		}
+
+		if invited[token] || address == normaliseAddress(self) || seen[address] {
 			continue
 		}
 
