@@ -38,6 +38,39 @@ func calendarMIMEType(method string) rfc822.MIMEType {
 // nobody has to choose between carbonate and their guests' inboxes.
 const noInvitations = "CARBONATE_NO_INVITATIONS"
 
+// TellsGuests reports whether guests are mailed about events that are saved.
+func TellsGuests() bool {
+	return os.Getenv(noInvitations) == ""
+}
+
+// Addresses returns the account's own addresses, starting with the one that
+// invitations are sent from.
+func Addresses(ctx context.Context, conn *proton.Conn) ([]string, error) {
+	calendars, err := List(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(calendars) == 0 {
+		return nil, fmt.Errorf("the account has no calendar")
+	}
+
+	keys, err := conn.CalendarKeys(ctx, calendars[0].ID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := []string{keys.Email}
+
+	for _, address := range keys.Addresses {
+		if address != keys.Email {
+			out = append(out, address)
+		}
+	}
+
+	return out, nil
+}
+
 // tellGuests mails an iTIP message to the addresses given.
 //
 // At Proton an invitation is mail, so this is the only thing that actually
@@ -47,7 +80,7 @@ const noInvitations = "CARBONATE_NO_INVITATIONS"
 // The message is sent from the calendar member's own address, because that is
 // who Proton lets us sign as and who the event names as organiser.
 func tellGuests(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, method string, addresses []string) error {
-	if len(addresses) == 0 || os.Getenv(noInvitations) != "" {
+	if len(addresses) == 0 || !TellsGuests() {
 		return nil
 	}
 
