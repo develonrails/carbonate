@@ -247,7 +247,7 @@ func Delete(ctx context.Context, conn *proton.Conn, calendarID, uid string) (boo
 		return false, err
 	}
 
-	events, err := fetchAll(ctx, conn, calendarID)
+	events, err := fetchAll(ctx, conn, calendarID, uid)
 	if err != nil {
 		return false, err
 	}
@@ -348,7 +348,7 @@ func sync(ctx context.Context, conn *proton.Conn, calendarID, memberID string, e
 // UID by design, so a write meant for one occurrence would rewrite the whole
 // series instead — which Proton refuses, since an event cannot be both.
 func findEvent(ctx context.Context, conn *proton.Conn, calendarID, uid string, recurrenceID int64) (event, series *rawEvent, err error) {
-	events, err := fetchAll(ctx, conn, calendarID)
+	events, err := fetchAll(ctx, conn, calendarID, uid)
 	if err != nil {
 		return nil, nil, err
 	}

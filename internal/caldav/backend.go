@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -403,9 +404,76 @@ func (b *Backend) events(ctx context.Context, calendarID string) ([]calendar.Eve
 		token = ""
 	}
 
+	if have, since := b.cache.Peek(calendarID); since != "" && token != "" && since != token {
+		if now := b.catchUp(ctx, calendarID, have, since); now != "" {
+			token = now
+		}
+	}
+
 	return b.cache.Get(ctx, calendarID, token, func(ctx context.Context) ([]calendar.Event, error) {
 		return b.store.Events(ctx, calendarID)
 	})
+}
+
+// maxReread bounds how many changed events are looked up one by one. Past it,
+// listing the calendar is the shorter road.
+const maxReread = 20
+
+// catchUp reads the events that changed since the cached ones were fetched,
+// and returns the change token the cache then stands at. An empty one means
+// the calendar has to be listed again, which is always a correct answer.
+func (b *Backend) catchUp(ctx context.Context, calendarID string, have []calendar.Event, since string) string {
+	changed, now, resync, err := b.store.Changes(ctx, calendarID, since)
+	if err != nil || resync || len(changed) > maxReread {
+		return ""
+	}
+
+	b.remember(calendarID, have)
+
+	var uids, ids []string
+
+	for _, id := range changed {
+		// By UID where it is known: a deleted event is then simply absent
+		// from the answer, where asking for its id is an error.
+		if uid, ok := b.rememberedUID(calendarID, id); ok {
+			if !slices.Contains(uids, uid) {
+				uids = append(uids, uid)
+			}
+
+			continue
+		}
+
+		ids = append(ids, id)
+	}
+
+	if !b.reread(ctx, calendarID, now, uids, ids) {
+		return ""
+	}
+
+	return now
+}
+
+// reread replaces the cached events with the given UIDs or ids by what Proton
+// has for them now, and reports whether it could.
+func (b *Backend) reread(ctx context.Context, calendarID, token string, uids, ids []string) bool {
+	var fresh []calendar.Event
+
+	if len(uids)+len(ids) > 0 {
+		var err error
+		if fresh, err = b.store.Reread(ctx, calendarID, uids, ids); err != nil {
+			return false
+		}
+	}
+
+	b.cache.Update(calendarID, token, func(events []calendar.Event) []calendar.Event {
+		kept := slices.DeleteFunc(slices.Clone(events), func(e calendar.Event) bool {
+			return slices.Contains(uids, e.UID) || slices.Contains(ids, e.ID)
+		})
+
+		return append(kept, fresh...)
+	})
+
+	return true
 }
 
 // group collects the events sharing a UID into one CalDAV resource.
@@ -650,7 +718,9 @@ func (b *Backend) PutCalendarObject(ctx context.Context, p string, cal *ical.Cal
 	b.mu.Unlock()
 
 	// Our own write is the one moment we know the cache is stale.
-	b.cache.Invalidate(id)
+	if !b.reread(ctx, id, "", []string{uid}, nil) {
+		b.cache.Invalidate(id)
+	}
 
 	return b.GetCalendarObject(ctx, p, nil)
 }
@@ -666,6 +736,10 @@ func (b *Backend) DeleteCalendarObject(ctx context.Context, p string) error {
 		return err
 	}
 
+	// Proton will report the deletion by event id, once the event is gone.
+	have, _ := b.cache.Peek(id)
+	b.remember(id, have)
+
 	deleted, err := b.store.Delete(ctx, id, uid)
 	if err != nil {
 		return err
@@ -675,7 +749,9 @@ func (b *Backend) DeleteCalendarObject(ctx context.Context, p string) error {
 	delete(b.names, path.Clean(p))
 	b.mu.Unlock()
 
-	b.cache.Invalidate(id)
+	b.cache.Update(id, "", func(events []calendar.Event) []calendar.Event {
+		return slices.DeleteFunc(slices.Clone(events), func(e calendar.Event) bool { return e.UID == uid })
+	})
 
 	if !deleted {
 		return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("no event with UID %s", uid))

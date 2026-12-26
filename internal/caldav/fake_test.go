@@ -3,6 +3,7 @@ package caldav
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ type fakeStore struct {
 
 	calendarCalls int
 	eventCalls    int
+	rereadCalls   int
 	tokenCalls    int
 
 	put    []string
@@ -68,6 +70,32 @@ func (f *fakeStore) Events(_ context.Context, calendarID string) ([]calendar.Eve
 	}
 
 	return f.events[calendarID], nil
+}
+
+// Reread answers as Proton does: a UID that is gone yields nothing, an id
+// that is gone is an error.
+func (f *fakeStore) Reread(_ context.Context, calendarID string, uids, ids []string) ([]calendar.Event, error) {
+	f.rereadCalls++
+
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	var out []calendar.Event
+
+	for _, id := range ids {
+		if !slices.ContainsFunc(f.events[calendarID], func(e calendar.Event) bool { return e.ID == id }) {
+			return nil, errors.New("no such event")
+		}
+	}
+
+	for _, e := range f.events[calendarID] {
+		if slices.Contains(uids, e.UID) || slices.Contains(ids, e.ID) {
+			out = append(out, e)
+		}
+	}
+
+	return out, nil
 }
 
 func (f *fakeStore) Put(_ context.Context, calendarID, ics string) (string, bool, error) {

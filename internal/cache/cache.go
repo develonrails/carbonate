@@ -72,6 +72,51 @@ func (c *Entries[T]) Get(ctx context.Context, key, token string, fetch func(cont
 	return items, nil
 }
 
+// Peek returns what is cached for key and the token it was fetched with. The
+// token is empty when nothing is.
+func (c *Entries[T]) Peek(key string) ([]T, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if e, ok := c.entries[key]; ok && e.valid {
+		return e.items, e.token
+	}
+
+	return nil, ""
+}
+
+// Update changes the cached items for key in place of fetching them all, and
+// moves their token unless token is empty. change must return a new slice:
+// readers may still hold the old one.
+//
+// It waits for a fetch that is under way, which could otherwise finish later
+// and put back what it read before the change.
+func (c *Entries[T]) Update(key, token string, change func([]T) []T) {
+	c.mu.Lock()
+	e, ok := c.entries[key]
+	c.mu.Unlock()
+
+	if !ok {
+		return
+	}
+
+	e.inflight.Lock()
+	defer e.inflight.Unlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !e.valid {
+		return
+	}
+
+	e.items = change(e.items)
+
+	if token != "" {
+		e.token = token
+	}
+}
+
 // Invalidate drops the entry for key.
 //
 // Proton records a change in its event loop a moment after accepting it, so

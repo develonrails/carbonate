@@ -396,3 +396,24 @@ func TestSplitLineRespectsQuotedParameters(t *testing.T) {
 		t.Errorf("the old value is still there: %s", got)
 	}
 }
+
+// Proton can report a new exception beside its series. Reread then finds the
+// exception twice, through the series' UID and through its own id, and both
+// copies would be served in one resource.
+func TestRereadKeepsEachEventOnce(t *testing.T) {
+	event := func(id string, recurrenceID int64) rawEvent {
+		return rawEvent{CalendarEvent: api.CalendarEvent{ID: id, UID: "meeting@example.com"}, RecurrenceID: recurrenceID}
+	}
+
+	// By UID: the series and its exception. By id: the exception again.
+	got := uniqueByID([]rawEvent{event("series", 0), event("exception", 1789808400), event("exception", 1789808400)})
+
+	var ids []string
+	for _, e := range got {
+		ids = append(ids, e.ID)
+	}
+
+	if strings.Join(ids, ",") != "series,exception" {
+		t.Errorf("events = %v, want each once, in the order found", ids)
+	}
+}

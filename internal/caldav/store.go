@@ -22,6 +22,9 @@ type Store interface {
 	// Events returns every event in a calendar, decrypted.
 	Events(ctx context.Context, calendarID string) ([]calendar.Event, error)
 
+	// Reread returns the events with the given UIDs or event ids, decrypted.
+	Reread(ctx context.Context, calendarID string, uids, ids []string) ([]calendar.Event, error)
+
 	// Put creates an event or replaces the one with the same UID, reporting
 	// whether it was created.
 	Put(ctx context.Context, calendarID, ics string) (uid string, created bool, err error)
@@ -82,6 +85,17 @@ func (s *protonStore) Calendars(ctx context.Context) ([]calendar.Calendar, error
 
 func (s *protonStore) Events(ctx context.Context, calendarID string) ([]calendar.Event, error) {
 	events, unreadable, err := calendar.Events(ctx, s.conn, calendarID)
+	if err != nil {
+		return nil, err
+	}
+
+	s.report(calendarID, unreadable)
+
+	return events, nil
+}
+
+func (s *protonStore) Reread(ctx context.Context, calendarID string, uids, ids []string) ([]calendar.Event, error) {
+	events, unreadable, err := calendar.Reread(ctx, s.conn, calendarID, uids, ids)
 	if err != nil {
 		return nil, err
 	}

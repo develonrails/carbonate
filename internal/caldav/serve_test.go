@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -137,8 +138,6 @@ func TestWriteMakesTheNextReadFresh(t *testing.T) {
 		t.Fatalf("ListCalendarObjects: %v", err)
 	}
 
-	before := fake.eventCalls
-
 	cal := ical.NewCalendar()
 	cal.Props.SetText(ical.PropVersion, "2.0")
 	cal.Props.SetText(ical.PropProductID, "-//test//EN")
@@ -152,12 +151,113 @@ func TestWriteMakesTheNextReadFresh(t *testing.T) {
 		t.Fatalf("PutCalendarObject: %v", err)
 	}
 
-	if _, err := b.ListCalendarObjects(context.Background(), path, nil); err != nil {
+	objects, err := b.ListCalendarObjects(context.Background(), path, nil)
+	if err != nil {
 		t.Fatalf("ListCalendarObjects: %v", err)
 	}
 
-	if fake.eventCalls == before {
-		t.Error("the cache survived our own write, so the new event would be invisible")
+	if len(objects) != 2 {
+		t.Errorf("got %d events after our own write, want the new one as well", len(objects))
+	}
+}
+
+// Listing a calendar takes Proton seconds for every hundred events, so a
+// change to one event must not cost a listing, whoever made it.
+func TestAChangeCostsNoListing(t *testing.T) {
+	ctx := context.Background()
+	fake := newFake()
+	b := New(fake, nil)
+	home := homeSetPath + token("cal-1") + "/"
+
+	paths := func() []string {
+		t.Helper()
+
+		objects, err := b.ListCalendarObjects(ctx, home, nil)
+		if err != nil {
+			t.Fatalf("ListCalendarObjects: %v", err)
+		}
+
+		var out []string
+		for _, o := range objects {
+			out = append(out, strings.TrimPrefix(o.Path, home))
+		}
+
+		return out
+	}
+
+	moved := func(ids ...string) {
+		next := fake.token + "+"
+		fake.changes[fake.token] = ids
+		fake.token = next
+	}
+
+	paths()
+
+	// Our own write, and Proton reporting it a moment later.
+	ics := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:new@example.com\r\nDTSTAMP:20260920T090000Z\r\nDTSTART:20260920T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+	cal, err := ical.NewDecoder(strings.NewReader(ics)).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := b.PutCalendarObject(ctx, home+"new@example.com.ics", cal, nil); err != nil {
+		t.Fatalf("PutCalendarObject: %v", err)
+	}
+
+	moved("new")
+
+	if got := paths(); len(got) != 2 {
+		t.Errorf("after a write: %v, want both events", got)
+	}
+
+	// An event added somewhere else, which only its id names.
+	fake.events["cal-1"] = append(fake.events["cal-1"], calendar.Event{
+		ID: "elsewhere", UID: "elsewhere@example.com", Properties: []string{"UID:elsewhere@example.com", "DTSTART:20260921T090000Z"},
+	})
+	moved("elsewhere")
+
+	if got := paths(); !slices.Contains(got, "elsewhere@example.com.ics") {
+		t.Errorf("after an event was added elsewhere: %v", got)
+	}
+
+	// One deleted here and one deleted elsewhere, both reported by id alone.
+	if err := b.DeleteCalendarObject(ctx, home+"new@example.com.ics"); err != nil {
+		t.Fatalf("DeleteCalendarObject: %v", err)
+	}
+
+	fake.events["cal-1"] = slices.DeleteFunc(fake.events["cal-1"], func(e calendar.Event) bool { return e.ID == "elsewhere" })
+	moved("new", "elsewhere")
+
+	if got := paths(); !slices.Equal(got, []string{"meeting@example.com.ics"}) {
+		t.Errorf("after both were deleted: %v", got)
+	}
+
+	if fake.eventCalls != 1 {
+		t.Errorf("the calendar was listed %d times, want once", fake.eventCalls)
+	}
+}
+
+// A change that cannot be looked up must not be lost.
+func TestAFailedLookupListsAgain(t *testing.T) {
+	ctx := context.Background()
+	fake := newFake()
+	b := New(fake, nil)
+	home := homeSetPath + token("cal-1") + "/"
+
+	if _, err := b.ListCalendarObjects(ctx, home, nil); err != nil {
+		t.Fatalf("ListCalendarObjects: %v", err)
+	}
+
+	fake.changes[fake.token] = []string{"created-and-deleted"}
+	fake.token = "token-2"
+
+	if _, err := b.ListCalendarObjects(ctx, home, nil); err != nil {
+		t.Fatalf("ListCalendarObjects: %v", err)
+	}
+
+	if fake.eventCalls != 2 {
+		t.Errorf("the calendar was listed %d times, want twice", fake.eventCalls)
 	}
 }
 

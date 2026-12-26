@@ -33,6 +33,10 @@ func (oneCalendar) Calendars(context.Context) ([]calendar.Calendar, error) {
 
 func (oneCalendar) Events(context.Context, string) ([]calendar.Event, error) { return nil, nil }
 
+func (oneCalendar) Reread(context.Context, string, []string, []string) ([]calendar.Event, error) {
+	return nil, nil
+}
+
 func (oneCalendar) Put(context.Context, string, string) (string, bool, error) {
 	return "", false, errors.New("read only")
 }
