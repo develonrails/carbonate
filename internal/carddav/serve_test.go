@@ -203,3 +203,46 @@ func TestContactsAreServedAsVersion3(t *testing.T) {
 		t.Errorf("version = %q, want 3.0", got)
 	}
 }
+
+// Apple's Contacts looks at the home set, not at the address book, to decide
+// whether contacts can be imported.
+func TestTheHomeSetIsWritable(t *testing.T) {
+	ask := func(path, props string) string {
+		t.Helper()
+
+		r := httptest.NewRequest("PROPFIND", path, strings.NewReader(`<propfind xmlns="DAV:"><prop>`+props+`</prop></propfind>`))
+		r.Header.Set("Depth", "1")
+		r.Header.Set("Content-Type", "application/xml")
+
+		w := httptest.NewRecorder()
+		New(newFakeContacts()).Handler().ServeHTTP(w, r)
+
+		return w.Body.String()
+	}
+
+	const right = "<write-content/>"
+
+	for name, props := range map[string]string{
+		"alone":       `<current-user-privilege-set/>`,
+		"with others": `<displayname/><current-user-privilege-set/><resourcetype/>`,
+	} {
+		home, book, _ := strings.Cut(ask(homeSetPath, props), "</response>")
+
+		found, missing, _ := strings.Cut(home, "HTTP/1.1 200 OK")
+		if !strings.Contains(found, right) {
+			t.Errorf("%s: the home set is not writable:\n%s", name, home)
+		}
+
+		if strings.Contains(missing, "current-user-privilege-set") {
+			t.Errorf("%s: the home set says both that it is writable and that it does not know:\n%s", name, home)
+		}
+
+		if strings.Count(book, "<privilege") != 2 || strings.Contains(book, right) {
+			t.Errorf("%s: the address book no longer answers for itself:\n%s", name, book)
+		}
+	}
+
+	if got := ask(homeSetPath, `<displayname/>`); strings.Contains(got, "privilege") {
+		t.Errorf("the rights are given unasked:\n%s", got)
+	}
+}
