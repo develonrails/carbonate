@@ -31,12 +31,23 @@ const (
 	notifyDevice = 1
 )
 
+// furthestAlarm is how far from the event its reminder may be. Proton's web
+// client leaves out those of 7000 days and more.
+const furthestAlarm = 7000 * 24 * time.Hour
+
 // alarmsOf turns the VALARM children of an event into Proton notifications.
 //
 // An alarm with no trigger is meaningless and is dropped rather than sent as
-// a reminder that would never fire.
+// a reminder that would never fire. So are the second of two that are the same,
+// and one decades away, which is what is left of the alarm in 1976 below once
+// another server has rewritten it. Proton refuses the whole event for either.
 func alarmsOf(event *ical.Event) []notification {
-	out := []notification{}
+	type kindAndOffset struct {
+		kind   int
+		offset time.Duration
+	}
+
+	out, seen := []notification{}, map[kindAndOffset]bool{}
 
 	for _, child := range event.Children {
 		if !strings.EqualFold(child.Name, ical.CompAlarm) {
@@ -64,10 +75,17 @@ func alarmsOf(event *ical.Event) []notification {
 			trigger = relative
 		}
 
-		out = append(out, notification{
-			Type:    notificationType(child.Props.Get("ACTION")),
-			Trigger: trigger,
-		})
+		kind := notificationType(child.Props.Get("ACTION"))
+
+		if offset, err := (&ical.Prop{Name: "TRIGGER", Value: trigger, Params: ical.Params{}}).Duration(); err == nil {
+			if offset.Abs() >= furthestAlarm || seen[kindAndOffset{kind, offset}] {
+				continue
+			}
+
+			seen[kindAndOffset{kind, offset}] = true
+		}
+
+		out = append(out, notification{Type: kind, Trigger: trigger})
 	}
 
 	return out

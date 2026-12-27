@@ -579,6 +579,12 @@ moment cannot be placed — an unparseable value, a `DTSTART` in a time zone
 this machine does not have — is dropped, because a reminder at the wrong time
 is worse than one the user can see is missing.
 
+Two more are dropped, because Proton refuses the whole event over them: the
+second of two alarms that are the same ("Duplicate alarm data", code 2001), and
+one decades away ("Invalid alarm trigger", code 2003). The latter is what is
+left of Apple's way of saying "no alert", an alarm in 1976, once another server
+has rewritten it as an offset.
+
 `Notifications` is **always sent, never omitted**. Leaving it out of an update
 keeps whatever was there before, so removing the last reminder would appear to
 work and change nothing.
