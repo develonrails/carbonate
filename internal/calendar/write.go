@@ -172,6 +172,10 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 		return "", false, fmt.Errorf("event has no UID")
 	}
 
+	if err := localise(event, func() (string, error) { return homeZone(ctx, conn) }); err != nil {
+		return "", false, err
+	}
+
 	keys, err := conn.CalendarKeys(ctx, calendarID)
 	if err != nil {
 		return "", false, err

@@ -545,6 +545,21 @@ Two rules that are not obvious from the table:
   sent as an empty encrypted blob. This is why our live test event came back
   with no `AttendeesEvents` and a null `CalendarKeyPacket`.
 
+### Times
+
+Proton takes a time in UTC or in one of the time zones it knows, and answers
+code 2001 to anything else. Two kinds are common in imported calendars, and are
+rewritten first:
+
+- **UTC under another name**, such as `TZID=Etc/UTC` ("Invalid timezone"),
+  becomes plain UTC.
+- **No time zone at all** ("Date-time must be localized") becomes the time zone
+  of the account, from `GET /calendar/v1/user-settings`. Proton's web client
+  does the same when it imports a file that names none.
+
+A client that imports a calendar stops at the first event refused, so one of
+these used to hold up all the others.
+
 ### Reminders
 
 VALARM does not go into an ICS part at all. Alarms travel as a separate
