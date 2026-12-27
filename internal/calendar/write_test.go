@@ -318,6 +318,50 @@ END:VCALENDAR
 	}
 }
 
+// Outlook names zones in its own words, which Go cannot place. A new time in
+// one is still a new time: Proton refuses it under the old SEQUENCE, and the
+// guests have to hear of it. The same time saved again is neither.
+func TestSequenceSeesNewTimesInAZoneGoDoesNotKnow(t *testing.T) {
+	const event = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//carbonate//test//EN
+BEGIN:VEVENT
+UID:meeting@example.com
+DTSTAMP:20260914T180000Z
+DTSTART;TZID=W. Europe Standard Time:20260916T110000
+DTEND;TZID=W. Europe Standard Time:20260916T120000
+SEQUENCE:3
+SUMMARY:Standup
+END:VEVENT
+END:VCALENDAR
+`
+
+	stored := &rawEvent{CalendarEvent: api.CalendarEvent{SharedEvents: []api.CalendarEventPart{{
+		Type: api.CalendarEventTypeSigned,
+		Data: event,
+	}}}}
+
+	for name, test := range map[string]struct {
+		old, new string
+		want     string
+	}{
+		"saved again":  {"", "", "3"},
+		"a new title":  {"SUMMARY:Standup", "SUMMARY:Planning", "3"},
+		"another time": {"T110000", "T140000", "4"},
+		"longer":       {"T120000", "T130000", "4"},
+	} {
+		sent := parse(t, strings.ReplaceAll(event, test.old, test.new))
+
+		if err := normaliseSequence(sent, stored, stored); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		if got := sent.Props.Get("SEQUENCE").Value; got != test.want {
+			t.Errorf("%s: SEQUENCE %s, want %s", name, got, test.want)
+		}
+	}
+}
+
 func TestStoredSequenceDefaultsToZero(t *testing.T) {
 	n, err := storedSequence(&rawEvent{})
 	if err != nil {
