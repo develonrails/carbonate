@@ -47,10 +47,13 @@ func TestSameMeeting(t *testing.T) {
 		"an occurrence skipped":      {"EXDATE;TZID=Europe/Amsterdam:20261007T110000", "EXDATE;TZID=Europe/Amsterdam:20261007T110000,20261014T110000", false},
 		"accepted":                   {"PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED", false},
 		"someone else invited along": {"END:VEVENT", "ATTENDEE:mailto:friend@example.com\nEND:VEVENT", false},
+		"a guest left out":           {"ATTENDEE;PARTSTAT=ACCEPTED:mailto:boss@example.com\n", "", false},
+		// The client last synced before the organiser answered.
+		"another guest's answer out of date": {"PARTSTAT=ACCEPTED:mailto:boss", "PARTSTAT=NEEDS-ACTION:mailto:boss", true},
 	} {
 		sent := parse(t, strings.Replace(theirMeeting, test.old, test.new, 1))
 
-		if got := sameMeeting(sent, parse(t, theirMeeting)); got != test.want {
+		if got := sameMeeting(sent, parse(t, theirMeeting), []string{"me@proton.me"}); got != test.want {
 			t.Errorf("%s: %v, want %v", name, got, test.want)
 		}
 	}

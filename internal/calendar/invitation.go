@@ -48,7 +48,7 @@ func checkInvitation(sent *ical.Event, existing, series *rawEvent, keys *proton.
 		return err
 	}
 
-	if !sameMeeting(sent, stored) {
+	if !sameMeeting(sent, stored, keys.Addresses) {
 		return ErrNotOrganizer
 	}
 
@@ -90,9 +90,10 @@ func putReminders(ctx context.Context, conn *proton.Conn, calendarID string, eve
 }
 
 // sameMeeting reports whether two versions of an event agree on everything
-// its guests can see, and on who is coming. Clients rewrite the rest freely.
-func sameMeeting(a, b *ical.Event) bool {
-	return sameTimes(a, b) && sameDetails(a, b) && maps.Equal(repliesOf(a), repliesOf(b))
+// its guests can see, on who is coming, and on the answer of the account,
+// whose addresses are own. Clients rewrite the rest freely.
+func sameMeeting(a, b *ical.Event, own []string) bool {
+	return sameTimes(a, b) && sameDetails(a, b) && maps.Equal(repliesOf(a, own), repliesOf(b, own))
 }
 
 // sameDetails reports whether the rest of what guests can see is the same. An
@@ -127,12 +128,31 @@ func textOf(event *ical.Event, name string) string {
 	return strings.TrimSpace(unescaped.Replace(prop.Value))
 }
 
-func repliesOf(event *ical.Event) map[string]int {
+// notOurs stands in for the answer of a guest who is not the account.
+const notOurs = -1
+
+// repliesOf names every guest, with the answer of those who are the account.
+//
+// Another guest's answer is not the account's to change, and a client sends
+// back the answers it last saw. Comparing those would refuse a new reminder
+// whenever someone else had answered since the client last synced.
+func repliesOf(event *ical.Event, own []string) map[string]int {
+	ours := make(map[string]bool, len(own))
+	for _, address := range own {
+		ours[canonicalAddress(address)] = true
+	}
+
 	out := make(map[string]int)
 
 	for i := range event.Props["ATTENDEE"] {
 		field := &event.Props["ATTENDEE"][i]
-		out[canonicalAddress(field.Value)] = partstat(field)
+		address := canonicalAddress(field.Value)
+
+		if ours[address] {
+			out[address] = partstat(field)
+		} else {
+			out[address] = notOurs
+		}
 	}
 
 	return out
