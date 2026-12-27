@@ -136,6 +136,37 @@ func TestPutAnswersAtTheClientsPath(t *testing.T) {
 	}
 }
 
+// Importing an address book saves its contacts one by one.
+func TestPutDoesNotFetchTheAddressBook(t *testing.T) {
+	fake := newFakeContacts()
+	b := New(fake)
+
+	card := make(vcard.Card)
+	card.SetValue(vcard.FieldVersion, "4.0")
+	card.SetValue(vcard.FieldUID, "new@example.com")
+	card.SetValue(vcard.FieldFormattedName, "Jan de Vries")
+
+	put, err := b.PutAddressObject(context.Background(), bookPath+"new.vcf", card, nil)
+	if err != nil {
+		t.Fatalf("PutAddressObject: %v", err)
+	}
+
+	if fake.listCalls != 0 || fake.tokenCalls != 0 {
+		t.Errorf("saving one contact listed them %d times and asked for the change token %d times", fake.listCalls, fake.tokenCalls)
+	}
+
+	// A client keeps the ETag it is given here, and fetches the contact again
+	// when the address book later shows another one.
+	served, err := b.GetAddressObject(context.Background(), bookPath+"new.vcf", nil)
+	if err != nil {
+		t.Fatalf("GetAddressObject: %v", err)
+	}
+
+	if put.ETag != served.ETag {
+		t.Errorf("saved with ETag %s, then served with %s", put.ETag, served.ETag)
+	}
+}
+
 func TestPutRejectsACardWithoutUID(t *testing.T) {
 	b := New(newFakeContacts())
 

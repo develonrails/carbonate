@@ -10,9 +10,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	api "github.com/ProtonMail/go-proton-api"
@@ -220,91 +222,168 @@ func uidOf(card vcard.Card, raw api.Contact) string {
 	return raw.ID
 }
 
-// Put creates a contact, or replaces the one with the same UID. It reports
-// whether the contact was created.
-func Put(ctx context.Context, conn *proton.Conn, card vcard.Card) (id string, created bool, err error) {
-	kr, err := conn.ContactWriteKeyRing()
+// Book writes to an account's contacts.
+//
+// A client addresses a contact by the UID on its card, and Proton by an ID of
+// its own. Finding one by the other means reading every card, which takes
+// several requests, more with each contact added. So what was read is
+// remembered: importing a few hundred contacts took hours without it.
+type Book struct {
+	conn *proton.Conn
+
+	// uids holds the UID on the card of each contact, by Proton's ID. It is
+	// empty for a card that cannot be read. Neither ever changes: a contact
+	// replaced by another client keeps both or gets a new ID.
+	mu   sync.Mutex
+	uids map[string]string
+}
+
+func NewBook(conn *proton.Conn) *Book {
+	return &Book{conn: conn, uids: make(map[string]string)}
+}
+
+// Put creates a contact, or replaces the one with the same UID. It returns the
+// contact as it is now stored, and whether it was created.
+func (b *Book) Put(ctx context.Context, card vcard.Card) (stored Contact, created bool, err error) {
+	kr, err := b.conn.ContactWriteKeyRing()
 	if err != nil {
-		return "", false, err
+		return Contact{}, false, err
 	}
 
 	uid := card.Value(vcard.FieldUID)
 	if uid == "" {
-		return "", false, fmt.Errorf("contact has no UID")
+		return Contact{}, false, fmt.Errorf("contact has no UID")
 	}
 
 	cards, err := split(kr, card)
 	if err != nil {
-		return "", false, err
+		return Contact{}, false, err
 	}
 
-	existing, err := findByUID(ctx, conn, uid)
+	// Proton's answer says when the contact was changed, which saves fetching
+	// the whole address book to find out.
+	as := func(c api.Contact) Contact {
+		b.learn(map[string]string{c.ID: uid})
+
+		return Contact{ID: c.ID, UID: uid, Modified: time.Unix(c.ModifyTime, 0), Card: card}
+	}
+
+	existing, err := b.find(ctx, uid)
 	if err != nil {
-		return "", false, err
+		return Contact{}, false, err
 	}
 
-	if existing != nil {
-		if _, err := conn.Client.UpdateContact(ctx, existing.ID, api.UpdateContactReq{Cards: cards}); err != nil {
-			return "", false, fmt.Errorf("updating contact: %w", err)
+	if existing != "" {
+		updated, err := b.conn.Client.UpdateContact(ctx, existing, api.UpdateContactReq{Cards: cards})
+		if err != nil {
+			return Contact{}, false, fmt.Errorf("updating contact: %w", err)
 		}
 
-		return existing.ID, false, nil
+		return as(updated), false, nil
 	}
 
-	res, err := conn.Client.CreateContacts(ctx, api.CreateContactsReq{
+	res, err := b.conn.Client.CreateContacts(ctx, api.CreateContactsReq{
 		Contacts:  []api.ContactCards{{Cards: cards}},
 		Overwrite: overwriteContact,
 		Labels:    labelsFor(card),
 	})
 	if err != nil {
-		return "", false, fmt.Errorf("creating contact: %w", err)
+		return Contact{}, false, fmt.Errorf("creating contact: %w", err)
 	}
 
 	if len(res) != 1 {
-		return "", false, fmt.Errorf("expected one create response, got %d", len(res))
+		return Contact{}, false, fmt.Errorf("expected one create response, got %d", len(res))
 	}
 
 	// The endpoint answers 200 even when the contact was refused, so the
 	// entry's own code is the real verdict.
 	if r := res[0].Response; r.Code != codeOK {
-		return "", false, fmt.Errorf("Proton refused the contact: %s (code %d)", r.Message, r.Code)
+		return Contact{}, false, fmt.Errorf("Proton refused the contact: %s (code %d)", r.Message, r.Code)
 	}
 
-	return res[0].Response.Contact.ID, true, nil
+	return as(res[0].Response.Contact), true, nil
 }
 
 // Delete removes the contact with the given UID, reporting whether one was
 // found.
-func Delete(ctx context.Context, conn *proton.Conn, uid string) (bool, error) {
-	existing, err := findByUID(ctx, conn, uid)
+func (b *Book) Delete(ctx context.Context, uid string) (bool, error) {
+	existing, err := b.find(ctx, uid)
 	if err != nil {
 		return false, err
 	}
 
-	if existing == nil {
+	if existing == "" {
 		return false, nil
 	}
 
-	if err := conn.Client.DeleteContacts(ctx, api.DeleteContactsReq{IDs: []string{existing.ID}}); err != nil {
+	if err := b.conn.Client.DeleteContacts(ctx, api.DeleteContactsReq{IDs: []string{existing}}); err != nil {
 		return false, fmt.Errorf("deleting contact: %w", err)
 	}
 
 	return true, nil
 }
 
-func findByUID(ctx context.Context, conn *proton.Conn, uid string) (*Contact, error) {
-	all, _, err := List(ctx, conn)
+// find returns the ID of the contact with the given UID, or nothing.
+//
+// Which contacts there are is asked every time, as other clients add and
+// delete them too. That is one request, and nothing to decrypt.
+func (b *Book) find(ctx context.Context, uid string) (string, error) {
+	index, err := b.conn.Client.GetAllContacts(ctx)
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("listing contacts: %w", err)
 	}
 
-	for i := range all {
-		if all[i].UID == uid {
-			return &all[i], nil
+	id, sure := b.recall(index, uid)
+	if sure {
+		return id, nil
+	}
+
+	all, unreadable, err := List(ctx, b.conn)
+	if err != nil {
+		return "", err
+	}
+
+	read := make(map[string]string, len(all)+len(unreadable))
+	for _, c := range all {
+		read[c.ID] = c.UID
+	}
+
+	for _, id := range unreadable {
+		read[id] = ""
+	}
+
+	b.learn(read)
+
+	id, _ = b.recall(index, uid)
+
+	return id, nil
+}
+
+// recall looks for a UID among the contacts in the index, and reports whether
+// that settles it. It does not when one of the others was never read.
+func (b *Book) recall(index []api.Contact, uid string) (id string, sure bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	sure = true
+
+	for _, meta := range index {
+		known, ok := b.uids[meta.ID]
+		if ok && known == uid {
+			return meta.ID, true
 		}
+
+		sure = sure && ok
 	}
 
-	return nil, nil
+	return "", sure
+}
+
+func (b *Book) learn(uids map[string]string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	maps.Copy(b.uids, uids)
 }
 
 // ToV3 returns a copy of the card as vCard 3.0.

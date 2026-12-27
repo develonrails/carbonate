@@ -23,8 +23,9 @@ type Store interface {
 	// Contacts returns every contact, decrypted.
 	Contacts(ctx context.Context) ([]contacts.Contact, error)
 
-	// Put creates a contact or replaces the one with the same UID.
-	Put(ctx context.Context, card vcard.Card) (id string, created bool, err error)
+	// Put creates a contact or replaces the one with the same UID, and returns
+	// it as it is now stored.
+	Put(ctx context.Context, card vcard.Card) (stored contacts.Contact, created bool, err error)
 
 	// Delete removes the contact with the given UID, reporting whether one
 	// was there.
@@ -37,6 +38,7 @@ type Store interface {
 
 type protonStore struct {
 	conn *proton.Conn
+	book *contacts.Book
 
 	// out is where a contact that cannot be read is reported, and reported
 	// is how it stays: an address book that is quietly one contact short is
@@ -53,7 +55,7 @@ type protonStore struct {
 // NewStore returns a Store reading and writing a Proton account. Contacts
 // that cannot be decrypted are reported to out; a nil writer says nothing.
 func NewStore(conn *proton.Conn, out io.Writer) Store {
-	return &protonStore{conn: conn, out: out, said: make(map[string]bool)}
+	return &protonStore{conn: conn, book: contacts.NewBook(conn), out: out, said: make(map[string]bool)}
 }
 
 func (s *protonStore) Contacts(ctx context.Context) ([]contacts.Contact, error) {
@@ -97,12 +99,12 @@ func short(id string) string {
 	return id[:8] + "…"
 }
 
-func (s *protonStore) Put(ctx context.Context, card vcard.Card) (string, bool, error) {
-	return contacts.Put(ctx, s.conn, card)
+func (s *protonStore) Put(ctx context.Context, card vcard.Card) (contacts.Contact, bool, error) {
+	return s.book.Put(ctx, card)
 }
 
 func (s *protonStore) Delete(ctx context.Context, uid string) (bool, error) {
-	return contacts.Delete(ctx, s.conn, uid)
+	return s.book.Delete(ctx, uid)
 }
 
 // ChangeToken summarises the contact listing: every id and when it last

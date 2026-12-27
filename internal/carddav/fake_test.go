@@ -52,21 +52,22 @@ func (f *fakeContacts) Contacts(context.Context) ([]contacts.Contact, error) {
 	return f.people, nil
 }
 
-func (f *fakeContacts) Put(_ context.Context, card vcard.Card) (string, bool, error) {
+func (f *fakeContacts) Put(_ context.Context, card vcard.Card) (contacts.Contact, bool, error) {
 	f.put = append(f.put, card)
 
 	if f.err != nil {
-		return "", false, f.err
+		return contacts.Contact{}, false, f.err
 	}
 
-	f.people = append(f.people, contacts.Contact{
+	stored := contacts.Contact{
 		ID:       "new",
 		UID:      card.Value(vcard.FieldUID),
 		Modified: time.Unix(2000, 0),
 		Card:     card,
-	})
+	}
+	f.people = append(f.people, stored)
 
-	return "new", f.created, nil
+	return stored, f.created, nil
 }
 
 func (f *fakeContacts) Delete(_ context.Context, uid string) (bool, error) {

@@ -377,6 +377,11 @@ anywhere Proton publishes.
   listing carries the metadata but no cards, and go-proton-api's other call
   fetches one contact at a time. Reading an address book is two requests, not
   one per contact.
+  **Saving a contact must not read the address book.** A client addresses a
+  contact by the UID on its card, and Proton by an ID of its own, so carbonate
+  remembers which is which and asks only for the index. An import saves the
+  contacts one by one, several at a time, and got down to three a minute when
+  each of them read all the others.
 - **`GetAllCalendarEvents` cannot be used.** It pages at go-proton-api's
   library-wide `maxPageSize` of 150, which the calendar endpoint rejects with
   "Invalid page size parameter" (code 2021). `internal/calendar` pages by hand

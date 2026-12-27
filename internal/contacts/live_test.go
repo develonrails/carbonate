@@ -29,7 +29,7 @@ func TestPutThenListReturnsTheContact(t *testing.T) {
 	conn := protontest.New(t).Connect(t)
 	ctx := context.Background()
 
-	if _, created, err := contacts.Put(ctx, conn, card("one@example.com", "Jan Jansen")); err != nil {
+	if _, created, err := contacts.NewBook(conn).Put(ctx, card("one@example.com", "Jan Jansen")); err != nil {
 		t.Fatalf("Put: %v", err)
 	} else if !created {
 		t.Error("the first write of a UID reported a replacement")
@@ -65,11 +65,11 @@ func TestPutTwiceReplaces(t *testing.T) {
 	conn := protontest.New(t).Connect(t)
 	ctx := context.Background()
 
-	if _, _, err := contacts.Put(ctx, conn, card("one@example.com", "Jan Jansen")); err != nil {
+	if _, _, err := contacts.NewBook(conn).Put(ctx, card("one@example.com", "Jan Jansen")); err != nil {
 		t.Fatalf("first Put: %v", err)
 	}
 
-	_, created, err := contacts.Put(ctx, conn, card("one@example.com", "Jan de Jong"))
+	_, created, err := contacts.NewBook(conn).Put(ctx, card("one@example.com", "Jan de Jong"))
 	if err != nil {
 		t.Fatalf("second Put: %v", err)
 	}
@@ -96,11 +96,11 @@ func TestDeleteRemovesTheContact(t *testing.T) {
 	conn := protontest.New(t).Connect(t)
 	ctx := context.Background()
 
-	if _, _, err := contacts.Put(ctx, conn, card("one@example.com", "Jan Jansen")); err != nil {
+	if _, _, err := contacts.NewBook(conn).Put(ctx, card("one@example.com", "Jan Jansen")); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
-	found, err := contacts.Delete(ctx, conn, "one@example.com")
+	found, err := contacts.NewBook(conn).Delete(ctx, "one@example.com")
 	if err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestDeleteRemovesTheContact(t *testing.T) {
 func TestDeleteReportsAnUnknownUID(t *testing.T) {
 	conn := protontest.New(t).Connect(t)
 
-	found, err := contacts.Delete(context.Background(), conn, "never-written@example.com")
+	found, err := contacts.NewBook(conn).Delete(context.Background(), "never-written@example.com")
 	if err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestContactsAreEncryptedToTheUserKey(t *testing.T) {
 	conn := protontest.New(t).Connect(t)
 	ctx := context.Background()
 
-	if _, _, err := contacts.Put(ctx, conn, card("one@example.com", "Jan Jansen")); err != nil {
+	if _, _, err := contacts.NewBook(conn).Put(ctx, card("one@example.com", "Jan Jansen")); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -181,7 +181,7 @@ func TestPutWithAReplacedUserKey(t *testing.T) {
 		t.Fatalf("AddKey: %v", err)
 	}
 
-	if _, _, err := contacts.Put(ctx, conn, card("one@example.com", "Jan Jansen")); err != nil {
+	if _, _, err := contacts.NewBook(conn).Put(ctx, card("one@example.com", "Jan Jansen")); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -192,5 +192,53 @@ func TestPutWithAReplacedUserKey(t *testing.T) {
 
 	if len(all) != 1 {
 		t.Errorf("got %d contacts, want 1", len(all))
+	}
+}
+
+// The same Book remembers what it wrote, and has to notice what others did.
+func TestBookKeepsUpWithOtherClients(t *testing.T) {
+	conn := protontest.New(t).Connect(t)
+	ctx := context.Background()
+	ours, theirs := contacts.NewBook(conn), contacts.NewBook(conn)
+
+	put := func(book *contacts.Book, uid, name string, want bool) contacts.Contact {
+		t.Helper()
+
+		stored, created, err := book.Put(ctx, card(uid, name))
+		if err != nil {
+			t.Fatalf("Put %s: %v", name, err)
+		}
+
+		if created != want {
+			t.Errorf("Put %s: created is %v, want %v", name, created, want)
+		}
+
+		return stored
+	}
+
+	put(ours, "one@example.com", "Jan Jansen", true)
+	put(ours, "one@example.com", "Jan de Jong", false)
+	put(theirs, "two@example.com", "Piet Jansen", true)
+	last := put(ours, "two@example.com", "Piet de Jong", false)
+
+	if found, err := theirs.Delete(ctx, "one@example.com"); err != nil || !found {
+		t.Fatalf("Delete: %v, %v", found, err)
+	}
+
+	if found, err := ours.Delete(ctx, "one@example.com"); err != nil || found {
+		t.Errorf("deleting what another client deleted: %v, %v", found, err)
+	}
+
+	all, _, err := contacts.List(ctx, conn)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	if len(all) != 1 || all[0].Card.Value(vcard.FieldFormattedName) != "Piet de Jong" {
+		t.Fatalf("left with %v, want Piet de Jong alone", all)
+	}
+
+	if all[0].ID != last.ID || !all[0].Modified.Equal(last.Modified) {
+		t.Errorf("Put returned %s at %v, and it is listed as %s at %v", last.ID, last.Modified, all[0].ID, all[0].Modified)
 	}
 }
