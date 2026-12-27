@@ -284,12 +284,16 @@ func Delete(ctx context.Context, conn *proton.Conn, calendarID, uid string) (boo
 	}
 
 	if len(off) > 0 {
+		// A client moves an event by saving it in one calendar and deleting
+		// it from the other. Unless that can be ruled out, nobody is told: a
+		// cancellation for a meeting that is still on takes it out of every
+		// guest's calendar, and nothing on this side would show it.
 		moved, err := inAnotherCalendar(ctx, conn, calendarID, uid)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "carbonate: %v\n", err)
+			fmt.Fprintf(os.Stderr, "carbonate: the event was deleted, but its guests are not told, since it may only have moved to another calendar: %v\n", err)
 		}
 
-		if moved {
+		if moved || err != nil {
 			off = nil
 		}
 	}
