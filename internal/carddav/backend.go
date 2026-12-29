@@ -42,22 +42,40 @@ type Backend struct {
 	// CardDAV lets the client name the resource, and Proton knows only the UID.
 	mu    sync.RWMutex
 	names map[string]string
+
+	// journal is what a client is told changed since it last asked. See sync.go.
+	journal *journal
+
+	// report is told what went wrong without failing a request.
+	report func(error)
 }
 
 func New(store Store) *Backend {
 	return &Backend{
-		store: store,
-		cache: cache.New[contacts.Contact](),
-		names: make(map[string]string),
+		store:   store,
+		cache:   cache.New[contacts.Contact](),
+		names:   make(map[string]string),
+		journal: newJournal(),
+		report:  func(error) {},
 	}
 }
 
+// RememberChanges keeps what changed in the contacts in file, so that after a
+// restart clients can still be told what they missed. Trouble with that later
+// on is given to report.
+func (b *Backend) RememberChanges(file string, report func(error)) error {
+	b.report = report
+
+	return b.journal.open(file)
+}
+
 // Handler returns an http.Handler serving CardDAV for this backend.
-// addressbook-query and addressbook-multiget are what go-webdav answers.
-// Nothing is claimed that is not served.
+// addressbook-query and addressbook-multiget are what go-webdav answers, and
+// sync-collection is answered in sync.go. Nothing is claimed that is not served.
 const supportedReportSet = `<supported-report-set xmlns="DAV:">` +
 	`<supported-report><report><addressbook-query xmlns="urn:ietf:params:xml:ns:carddav"/></report></supported-report>` +
 	`<supported-report><report><addressbook-multiget xmlns="urn:ietf:params:xml:ns:carddav"/></report></supported-report>` +
+	`<supported-report><report><sync-collection/></report></supported-report>` +
 	`</supported-report-set>`
 
 // Handler returns an http.Handler serving CardDAV for this backend.
@@ -68,6 +86,9 @@ const supportedReportSet = `<supported-report-set xmlns="DAV:">` +
 // address book and never writes to it — or syncs it.
 func (b *Backend) Handler() http.Handler {
 	h := davcompat.Wrap(&carddav.Handler{Backend: b, Prefix: prefix}, davcompat.Options{
+		ServeSync:        b.serveSync,
+		SyncToken:        b.syncToken,
+		Reports:          func(p string) bool { return path.Clean(p) == path.Clean(bookPath) },
 		SupportedReports: supportedReportSet,
 		CTag:             b.ctag,
 		WritableHome:     homeSetPath,
@@ -147,12 +168,7 @@ func (b *Backend) DeleteAddressBook(ctx context.Context, p string) error {
 // says something has moved. It is the token the ctag is built from, so a
 // client that was told of a change is also given it.
 func (b *Backend) list(ctx context.Context) ([]contacts.Contact, error) {
-	changeToken, ok := ctx.Value(tokenKey{}).(func() (string, error))
-	if !ok {
-		changeToken = func() (string, error) { return b.store.ChangeToken(ctx) }
-	}
-
-	token, err := changeToken()
+	token, err := b.changeToken(ctx)
 	if err != nil {
 		// Without a token there is no way to tell stale from current, so
 		// serve fresh data rather than risk serving old.
@@ -162,6 +178,14 @@ func (b *Backend) list(ctx context.Context) ([]contacts.Contact, error) {
 	return b.cache.Get(ctx, "contacts", token, func(ctx context.Context) ([]contacts.Contact, error) {
 		return b.store.Contacts(ctx)
 	})
+}
+
+func (b *Backend) changeToken(ctx context.Context) (string, error) {
+	if token, ok := ctx.Value(tokenKey{}).(func() (string, error)); ok {
+		return token()
+	}
+
+	return b.store.ChangeToken(ctx)
 }
 
 func objectPath(uid string) string {
@@ -213,7 +237,11 @@ func object(c contacts.Contact) carddav.AddressObject {
 }
 
 func (b *Backend) ListAddressObjects(ctx context.Context, p string, req *carddav.AddressDataRequest) ([]carddav.AddressObject, error) {
-	all, err := b.list(ctx)
+	b.journal.reading.Lock()
+	defer b.journal.reading.Unlock()
+
+	// A client that has seen a contact has to be told when it is gone.
+	all, err := b.catchUp(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +322,10 @@ func (b *Backend) PutAddressObject(ctx context.Context, p string, card vcard.Car
 	// all of them, for each one a client uploads.
 	obj := object(stored)
 	obj.Path = path.Clean(p)
+
+	if err := b.journal.saved(objectPath(uid), obj.ETag); err != nil {
+		b.report(err)
+	}
 
 	return &obj, nil
 }

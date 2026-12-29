@@ -62,6 +62,10 @@ type SyncFunc func(w http.ResponseWriter, r *http.Request) bool
 
 // Options are what a protocol supplies on top of the shared corrections.
 type Options struct {
+	// Reports tells which paths SupportedReports is about, besides the one a
+	// request is for. A client that lists the home set asks about what is in it.
+	Reports func(path string) bool
+
 	// SupportedReports is the XML for supported-report-set. Empty means the
 	// property is not answered, and nothing is claimed that is not served.
 	SupportedReports string
@@ -84,6 +88,11 @@ type Options struct {
 
 	// Properties supplies further ones for the resource at a path.
 	Properties func(ctx context.Context, path string) []Property
+
+	// SyncToken supplies the token a collection's sync-collection report would
+	// give now, if it has one. A client that reads the collection in another
+	// way starts from it.
+	SyncToken CTagFunc
 }
 
 // Property is one go-webdav does not know, and the element that answers it.
@@ -107,7 +116,7 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 			}
 		}
 
-		wantCTag, wantReports, wantColor := false, false, false
+		wantCTag, wantReports, wantColor, wantToken := false, false, false, false
 		further := ""
 
 		if r.Method == "PROPFIND" && r.Body != nil {
@@ -128,6 +137,10 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 					}
 				}
 
+				if opts.SyncToken != nil {
+					stripped, wantToken = stripProp(stripped, "sync-token")
+				}
+
 				stripped = fillEmptyProp(stripped)
 
 				r.Body = io.NopCloser(bytes.NewReader(stripped))
@@ -141,10 +154,23 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 			r = r.WithContext(context.WithValue(r.Context(), replacedKey{}, &rec.replaced))
 		}
 
+		// Taken before the collection is read. What changes in between is then
+		// reported to the client once more, instead of never.
+		var token string
+		if wantToken {
+			token, _ = opts.SyncToken(r.Context(), r.URL.Path)
+		}
+
 		next.ServeHTTP(rec, r)
 
 		if wantReports && opts.SupportedReports != "" {
 			rec.body = *bytes.NewBuffer(injectProp(rec.body.Bytes(), r.URL.Path, opts.SupportedReports))
+
+			if opts.Reports != nil {
+				rec.body = *bytes.NewBuffer(injectCTags(rec.body.Bytes(), func(href string) (string, bool) {
+					return opts.SupportedReports, path.Clean(href) != path.Clean(r.URL.Path) && opts.Reports(href)
+				}))
+			}
 		}
 
 		if further != "" {
@@ -164,6 +190,17 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 
 		if opts.WritableHome != "" && r.Method == "PROPFIND" {
 			rec.body = *bytes.NewBuffer(grantHome(rec.body.Bytes(), opts.WritableHome))
+		}
+
+		if wantToken {
+			rec.body = *bytes.NewBuffer(injectCTags(rec.body.Bytes(), func(href string) (string, bool) {
+				value := token
+				if path.Clean(href) != path.Clean(r.URL.Path) {
+					value, _ = opts.SyncToken(r.Context(), href)
+				}
+
+				return fmt.Sprintf(`<sync-token xmlns="DAV:">%s</sync-token>`, html.EscapeString(value)), value != ""
+			}))
 		}
 
 		if wantColor && opts.Color != nil {

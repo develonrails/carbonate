@@ -199,6 +199,33 @@ Three things are not obvious:
   something this process never saw, the client is told to read everything
   rather than left holding an event that no longer exists.
 
+**Contacts have no such loop,** so carbonate keeps a journal of its own. When
+they are read for a client, they are compared with what they were the time
+before, by path and ETag. Each comparison that finds something raises a count, and every
+contact carries the count at which it last changed or went away. The sync token
+is that count, together with an ID that tells the journal from another one, and
+the ctag, for clients that compare tokens to see whether anything happened.
+
+The journal is kept beside the session, in `contact-changes.json`. That is not
+only to save a client work. Contacts on macOS 26 does not notice a deletion by
+itself: where it compares the address book with its own, it takes the path of
+the address book for that of every contact in it, and finds nothing to remove.
+It has to be told, and a token that is lost with a restart would lose the
+deletions with it.
+
+It also has to be told that it can ask, and from where. It lists the home set
+with `Depth: 1`, so `supported-report-set` is answered for the address book in
+there as well. And it never asks without a token, which others do to begin: it
+takes its first one from the `sync-token` property of the address book, and
+lists the contacts that one time.
+
+That property is answered without fetching the contacts. It is asked for along
+with the home set, where a client expects an answer at once: with a few hundred
+contacts, fetching them takes longer than Contacts waits. It gives up, which
+ends the fetching too, and the next attempt goes the same way. The count in the
+token may therefore be an earlier one, and the client is told of some changes it
+has already seen.
+
 ### The ctag
 
 `GET /calendar/v1/{id}/modelevents/latest` returns the calendar event loop's
