@@ -2,6 +2,7 @@ package calendar
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -198,6 +199,35 @@ func TestAppleNoAlertIsNoReminder(t *testing.T) {
 
 	if got := alarmsOf(parse(t, none)); len(got) != 0 {
 		t.Errorf("alarms = %v, want none", got)
+	}
+}
+
+func TestAlarmsProtonRefusesAreDropped(t *testing.T) {
+	alarms := func(triggers ...string) string {
+		block := withAlarm[strings.Index(withAlarm, "BEGIN:VALARM"):strings.Index(withAlarm, "END:VEVENT")]
+
+		var all strings.Builder
+		for _, trigger := range triggers {
+			all.WriteString(strings.Replace(block, "-PT15M", trigger, 1))
+		}
+
+		return strings.Replace(withAlarm, block, all.String(), 1)
+	}
+
+	for name, test := range map[string]struct{ in, want []string }{
+		"the same twice":              {in: []string{"-P1D", "-PT1H", "-P1D"}, want: []string{"-P1D", "-PT1H"}},
+		"the same, written otherwise": {in: []string{"-PT60M", "-PT1H"}, want: []string{"-PT60M"}},
+		"before and after":            {in: []string{"-PT15M", "PT15M"}, want: []string{"-PT15M", "PT15M"}},
+		"left of an alarm in 1976":    {in: []string{"-PT1H", "-P18066DT16H4M"}, want: []string{"-PT1H"}},
+	} {
+		got := []string{}
+		for _, alarm := range alarmsOf(parse(t, alarms(test.in...))) {
+			got = append(got, alarm.Trigger)
+		}
+
+		if !slices.Equal(got, test.want) {
+			t.Errorf("%s: kept %v, want %v", name, got, test.want)
+		}
 	}
 }
 

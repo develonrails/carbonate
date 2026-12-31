@@ -545,6 +545,21 @@ Two rules that are not obvious from the table:
   sent as an empty encrypted blob. This is why our live test event came back
   with no `AttendeesEvents` and a null `CalendarKeyPacket`.
 
+### Times
+
+Proton takes a time in UTC or in one of the time zones it knows, and answers
+code 2001 to anything else. Two kinds are common in imported calendars, and are
+rewritten first:
+
+- **UTC under another name**, such as `TZID=Etc/UTC` ("Invalid timezone"),
+  becomes plain UTC.
+- **No time zone at all** ("Date-time must be localized") becomes the time zone
+  of the account, from `GET /calendar/v1/user-settings`. Proton's web client
+  does the same when it imports a file that names none.
+
+A client that imports a calendar stops at the first event refused, so one of
+these used to hold up all the others.
+
 ### Reminders
 
 VALARM does not go into an ICS part at all. Alarms travel as a separate
@@ -563,6 +578,12 @@ allow in one duration, and the offset is the same either way. An alarm whose
 moment cannot be placed — an unparseable value, a `DTSTART` in a time zone
 this machine does not have — is dropped, because a reminder at the wrong time
 is worse than one the user can see is missing.
+
+Two more are dropped, because Proton refuses the whole event over them: the
+second of two alarms that are the same ("Duplicate alarm data", code 2001), and
+one decades away ("Invalid alarm trigger", code 2003). The latter is what is
+left of Apple's way of saying "no alert", an alarm in 1976, once another server
+has rewritten it as an offset.
 
 `Notifications` is **always sent, never omitted**. Leaving it out of an update
 keeps whatever was there before, so removing the last reminder would appear to
