@@ -487,7 +487,7 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 	if email == "" && b.driveSess != nil {
 		email = b.driveSess.Username
 	}
-	paths := server.PathsFile(b.path)
+	paths, changes := server.PathsFile(b.path), server.ContactsFile(b.path)
 	b.activity = activity
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -510,6 +510,7 @@ func (b *bridge) start(address string, activity io.Writer, watch time.Duration) 
 			Activity: activity,
 			Watch:    watch,
 			Paths:    paths,
+			Contacts: changes,
 			Files:    &b.files,
 
 			CalendarsOn: b.calendarsOn,

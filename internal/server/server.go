@@ -62,6 +62,10 @@ type Options struct {
 	// through carbonate. Empty keeps them only while the process lives.
 	Paths string
 
+	// Contacts is the file that keeps what changed in the contacts, for clients
+	// to be told. Empty keeps it only while the process lives.
+	Contacts string
+
 	// Files is served as WebDAV from the root of the address — Proton Drive,
 	// when it is connected. Nil serves an empty folder.
 	Files webdav.FileSystem
@@ -80,6 +84,16 @@ func PathsFile(sessionPath string) string {
 	}
 
 	return filepath.Join(filepath.Dir(sessionPath), "calendar-paths.json")
+}
+
+// ContactsFile returns where what changed in the contacts is kept: beside the
+// session as well.
+func ContactsFile(sessionPath string) string {
+	if sessionPath == "" {
+		return ""
+	}
+
+	return filepath.Join(filepath.Dir(sessionPath), "contact-changes.json")
 }
 
 // Serve runs the CalDAV and CardDAV server until the context is cancelled.
@@ -113,6 +127,17 @@ func Serve(ctx context.Context, conn *proton.Conn, opts Options) error {
 		}
 
 		addressBook := carddav.New(carddav.NewStore(conn, activity))
+
+		if opts.Contacts != "" {
+			report := func(err error) {
+				if activity != nil {
+					fmt.Fprintf(activity, "contacts: %v\n", err)
+				}
+			}
+			if err := addressBook.RememberChanges(opts.Contacts, report); err != nil {
+				fmt.Fprintf(out, "carbonate: %v\n", err)
+			}
+		}
 
 		go calendars.Watch(ctx, opts.Watch, activity, opts.CalendarsOn)
 
