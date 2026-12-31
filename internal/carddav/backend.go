@@ -70,6 +70,7 @@ func (b *Backend) Handler() http.Handler {
 	h := davcompat.Wrap(&carddav.Handler{Backend: b, Prefix: prefix}, davcompat.Options{
 		SupportedReports: supportedReportSet,
 		CTag:             b.ctag,
+		WritableHome:     homeSetPath,
 	})
 
 	// A multiget looks up every contact separately. Proton is asked for the

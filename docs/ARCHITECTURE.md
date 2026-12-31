@@ -149,6 +149,11 @@ corrects both on the way out rather than forking the library:
   both return `FALSE`, which ends the traversal). A ctag it never reads is a
   calendar it refetches in full on every poll; a `supported-report-set` it
   never reads is `sync-collection` it never asks for.
+- **The home set has no privileges.** go-webdav gives them for the address book
+  and calls the property unknown on the home set above it. Apple's Contacts
+  looks only there, and greys out Import without an answer. It is now told that
+  what is in the home set can be read and changed, and nothing about adding
+  address books to it.
 - **An empty CardDAV filter matches nothing.** RFC 6352 makes the filter
   optional and an absent one matches everything, but go-webdav reads a filter
   with no conditions as matching nothing. A client that sends no filter would

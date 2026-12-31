@@ -66,6 +66,10 @@ type Options struct {
 	// property is not answered, and nothing is claimed that is not served.
 	SupportedReports string
 
+	// WritableHome is the path of a home set to report as one whose contents
+	// may be changed. go-webdav only says so of the collections in it.
+	WritableHome string
+
 	// CTag supplies the collection's change token, if there is one.
 	CTag CTagFunc
 
@@ -158,6 +162,10 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 			}))
 		}
 
+		if opts.WritableHome != "" && r.Method == "PROPFIND" {
+			rec.body = *bytes.NewBuffer(grantHome(rec.body.Bytes(), opts.WritableHome))
+		}
+
 		if wantColor && opts.Color != nil {
 			rec.body = *bytes.NewBuffer(injectCTags(rec.body.Bytes(), func(href string) (string, bool) {
 				value, err := opts.Color(r.Context(), href)
@@ -214,6 +222,46 @@ func fillEmptyProp(body []byte) []byte {
 
 		return append(append(append([]byte{}, match[:i+1]...), []byte(`<resourcetype xmlns="DAV:"/>`)...), match[i+1:]...)
 	})
+}
+
+// homeRights is what may be done in a home set: read what is there and change
+// it. Nothing is said about adding collections to it.
+const homeRights = `<current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><write-content/></privilege></current-user-privilege-set>`
+
+// grantHome says what the user may do in a home set, where go-webdav answers
+// that it does not know the property. Apple's Contacts takes that for no, and
+// greys out Import.
+//
+// Unlike the properties above, this one is not kept from go-webdav. The same
+// request asks it about the collections in the home set, which it knows. That
+// it was asked for shows in the answer, which names what is not known.
+func grantHome(body []byte, home string) []byte {
+	asked := false
+
+	body = responsePattern.ReplaceAllFunc(body, func(response []byte) []byte {
+		href := hrefPattern.FindSubmatch(response)
+		if href == nil || path.Clean(html.UnescapeString(string(href[2]))) != path.Clean(home) {
+			return response
+		}
+
+		if response, asked = stripProp(response, "current-user-privilege-set"); !asked {
+			return response
+		}
+
+		return propstatPattern.ReplaceAllFunc(response, func(propstat []byte) []byte {
+			if emptyPropPattern.Match(propstat) {
+				return nil
+			}
+
+			return propstat
+		})
+	})
+
+	if !asked {
+		return body
+	}
+
+	return injectProp(body, home, homeRights)
 }
 
 // injectProp adds a property to the response describing collection.
