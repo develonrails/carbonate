@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +51,9 @@ type protonStore struct {
 	// log.
 	mu   sync.Mutex
 	said map[string]bool
+
+	// last is what was read the last time. Only what changed is read again.
+	last []contacts.Contact
 }
 
 // NewStore returns a Store reading and writing a Proton account. Contacts
@@ -59,10 +63,18 @@ func NewStore(conn *proton.Conn, out io.Writer) Store {
 }
 
 func (s *protonStore) Contacts(ctx context.Context) ([]contacts.Contact, error) {
-	people, unreadable, err := contacts.List(ctx, s.conn)
+	s.mu.Lock()
+	last := s.last
+	s.mu.Unlock()
+
+	people, unreadable, err := contacts.Reread(ctx, s.conn, last)
 	if err != nil {
 		return nil, err
 	}
+
+	s.mu.Lock()
+	s.last = people
+	s.mu.Unlock()
 
 	s.report(unreadable)
 
@@ -100,7 +112,19 @@ func short(id string) string {
 }
 
 func (s *protonStore) Put(ctx context.Context, card vcard.Card) (contacts.Contact, bool, error) {
-	return s.book.Put(ctx, card)
+	stored, created, err := s.book.Put(ctx, card)
+	s.forget(stored.ID)
+
+	return stored, created, err
+}
+
+// forget makes sure that a contact is read again. Proton says to the second
+// when it changed, and it may have been read in that same second.
+func (s *protonStore) forget(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.last = slices.DeleteFunc(slices.Clone(s.last), func(c contacts.Contact) bool { return c.ID == id })
 }
 
 func (s *protonStore) Delete(ctx context.Context, uid string) (bool, error) {

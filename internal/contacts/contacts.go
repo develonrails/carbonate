@@ -124,6 +124,13 @@ type Contact struct {
 // silently goes missing is the kind of fault nobody reports until long after
 // it started.
 func List(ctx context.Context, conn *proton.Conn) ([]Contact, []string, error) {
+	return Reread(ctx, conn, nil)
+}
+
+// Reread is List for a caller that has the contacts from an earlier time. It
+// takes the ones that did not change from there, as reading them all takes
+// Proton seconds for every page.
+func Reread(ctx context.Context, conn *proton.Conn, before []Contact) ([]Contact, []string, error) {
 	kr, err := conn.ContactKeyRing(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -137,19 +144,34 @@ func List(ctx context.Context, conn *proton.Conn) ([]Contact, []string, error) {
 		return nil, nil, fmt.Errorf("fetching contacts: %w", err)
 	}
 
+	known := make(map[string]Contact, len(before))
+	for _, c := range before {
+		known[c.ID] = c
+	}
+
+	out := make([]Contact, 0, len(index))
 	modified := make(map[string]int64, len(index))
+
+	var changed, unreadable []string
+
 	for _, meta := range index {
 		modified[meta.ID] = meta.ModifyTime
+
+		if c, ok := known[meta.ID]; ok && c.Modified.Unix() == meta.ModifyTime {
+			out = append(out, c)
+		} else {
+			changed = append(changed, meta.ID)
+		}
 	}
 
-	exported, err := exportAll(ctx, conn)
-	if err != nil {
-		return nil, nil, err
+	exported, ok := exportEach(ctx, conn, changed, len(index))
+	if !ok {
+		out = out[:0]
+
+		if exported, err = exportAll(ctx, conn); err != nil {
+			return nil, nil, err
+		}
 	}
-
-	out := make([]Contact, 0, len(exported))
-
-	var unreadable []string
 
 	for _, r := range exported {
 		card, err := r.Cards.Merge(kr)
@@ -204,6 +226,28 @@ func exportAll(ctx context.Context, conn *proton.Conn) ([]exportedContact, error
 			return all, nil
 		}
 	}
+}
+
+// exportEach fetches the cards of the given contacts, out of so many. It reports
+// false if fetching all of them is the better way: it takes fewer requests, or
+// one of the contacts is not there any more.
+func exportEach(ctx context.Context, conn *proton.Conn, ids []string, total int) ([]exportedContact, bool) {
+	if len(ids)*exportPageSize > total {
+		return nil, false
+	}
+
+	out := make([]exportedContact, 0, len(ids))
+
+	for _, id := range ids {
+		c, err := conn.Client.GetContact(ctx, id)
+		if err != nil {
+			return nil, false
+		}
+
+		out = append(out, exportedContact{ID: id, Cards: c.Cards})
+	}
+
+	return out, true
 }
 
 // uidOf returns the contact's vCard UID, falling back to Proton's own.

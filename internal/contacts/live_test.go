@@ -2,6 +2,7 @@ package contacts_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
@@ -241,4 +242,71 @@ func TestBookKeepsUpWithOtherClients(t *testing.T) {
 	if all[0].ID != last.ID || !all[0].Modified.Equal(last.Modified) {
 		t.Errorf("Put returned %s at %v, and it is listed as %s at %v", last.ID, last.Modified, all[0].ID, all[0].Modified)
 	}
+}
+
+// With enough contacts to make it worth it, only what changed is read again.
+func TestRereadReadsWhatChanged(t *testing.T) {
+	conn := protontest.New(t).Connect(t)
+	ctx := context.Background()
+	book := contacts.NewBook(conn)
+
+	put := func(uid, name string) {
+		t.Helper()
+
+		if _, _, err := book.Put(ctx, card(uid, name)); err != nil {
+			t.Fatalf("Put %s: %v", uid, err)
+		}
+	}
+
+	for i := range 52 {
+		put(fmt.Sprintf("%d@example.com", i), "Jan Jansen")
+	}
+
+	before, _, err := contacts.List(ctx, conn)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	// Known to be different from what Proton has, to see where it comes from.
+	for _, c := range before {
+		c.Card.SetValue(vcard.FieldFormattedName, "remembered")
+	}
+
+	check := func(when string, want map[string]string, total int) {
+		t.Helper()
+
+		now, unreadable, err := contacts.Reread(ctx, conn, before)
+		if err != nil || len(unreadable) != 0 {
+			t.Fatalf("%s: %v, unreadable %v", when, err, unreadable)
+		}
+
+		if len(now) != total {
+			t.Errorf("%s: got %d contacts, want %d", when, len(now), total)
+		}
+
+		for _, c := range now {
+			name := want[c.UID]
+			if name == "" {
+				name = "remembered"
+			}
+
+			if got := c.Card.Value(vcard.FieldFormattedName); got != name {
+				t.Errorf("%s: %s is called %q, want %q", when, c.UID, got, name)
+			}
+		}
+
+		before = now
+	}
+
+	put("7@example.com", "Piet Jansen")
+	check("one changed", map[string]string{"7@example.com": "Piet Jansen"}, 52)
+
+	put("new@example.com", "Piet de Jong")
+	check("one added", map[string]string{"7@example.com": "Piet Jansen", "new@example.com": "Piet de Jong"}, 53)
+
+	if _, err := book.Delete(ctx, "7@example.com"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	check("one deleted", map[string]string{"new@example.com": "Piet de Jong"}, 52)
 }

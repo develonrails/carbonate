@@ -382,6 +382,12 @@ anywhere Proton publishes.
   listing carries the metadata but no cards, and go-proton-api's other call
   fetches one contact at a time. Reading an address book is two requests, not
   one per contact.
+
+  Proton takes seconds for each page of the export, though, so an address book
+  of a few hundred contacts takes half a minute or more. Once it has been read,
+  only the contacts whose modify time moved are fetched, one by one, unless they
+  are so many that the export takes fewer requests.
+
   **Saving a contact must not read the address book.** A client addresses a
   contact by the UID on its card, and Proton by an ID of its own, so carbonate
   remembers which is which and asks only for the index. An import saves the
