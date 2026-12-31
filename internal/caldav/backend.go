@@ -75,6 +75,12 @@ type Backend struct {
 	// creating lets one of them be made at a time.
 	paths    *paths
 	creating sync.Mutex
+
+	// addresses is set when guests are told of what is saved, and known is
+	// what it answered. See scheduling.go.
+	addresses  func(ctx context.Context) ([]string, error)
+	known      []string
+	scheduling sync.Mutex
 }
 
 // New returns a backend reading and writing through store.
@@ -113,18 +119,29 @@ func (b *Backend) RememberPaths(file string) error {
 
 // Handler returns an http.Handler serving CalDAV for this backend.
 func (b *Backend) Handler() http.Handler {
-	dav := davcompat.Wrap(&caldav.Handler{Backend: b, Prefix: prefix}, davcompat.Options{
+	options := davcompat.Options{
 		SupportedReports: supportedReportSet,
 		CTag:             b.ctag,
 		Color:            b.color,
 		ServeSync: func(w http.ResponseWriter, r *http.Request) bool {
 			return serveSync(w, r, b.sync)
 		},
-	})
+	}
+
+	if b.addresses != nil {
+		options.Class = scheduleClass
+		options.Properties = b.scheduleProperties
+	}
+
+	dav := davcompat.Wrap(&caldav.Handler{Backend: b, Prefix: prefix}, options)
 
 	// Making and changing a calendar are answered here: go-webdav knows
 	// neither MKCALENDAR nor PROPPATCH. See collections.go.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b.addresses != nil && b.serveSchedule(w, r) {
+			return
+		}
+
 		switch r.Method {
 		case "MKCALENDAR":
 			b.serveMkcalendar(w, r)
@@ -703,6 +720,10 @@ func (b *Backend) PutCalendarObject(ctx context.Context, p string, cal *ical.Cal
 	}
 
 	_, created, err := b.store.Put(ctx, id, buf.String())
+	if errors.Is(err, calendar.ErrNotOrganizer) {
+		return nil, webdav.NewHTTPError(http.StatusForbidden, err)
+	}
+
 	if err != nil {
 		return nil, err
 	}

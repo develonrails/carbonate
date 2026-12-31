@@ -683,15 +683,25 @@ not need it.
 without learning who was invited, and naming our storage in a guest's mail
 client serves nobody.
 
-**Only a change to the guest list is announced.** A newly invited guest gets a
-REQUEST and a dropped one gets a CANCEL. A CalDAV client re-PUTs an unchanged
-event as a matter of course, and `SEQUENCE` cannot tell that apart from a real
-edit, since carbonate forces it to increase on every write. Mailing on every
-PUT would make carbonate a nuisance to people who never installed it.
+**Only what a guest can see is announced.** A CalDAV client re-PUTs an
+unchanged event as a matter of course, and mailing everyone each time would be
+a nuisance. So the event is compared with the one Proton holds, as Proton's web
+client does:
 
-The cost is that a guest is not told when the *time* changes. Fixing that needs
-a way to tell a material edit from a re-PUT, which the stored event does not
-currently provide.
+| The write | Who is mailed |
+|---|---|
+| A guest added | That guest gets a REQUEST |
+| A guest dropped | That guest gets a CANCEL |
+| Another time, rule, title, place or description, or an occurrence skipped | Every guest who stays gets a REQUEST |
+| The event deleted | Every guest gets a CANCEL |
+| A reminder, a colour, or nothing at all | Nobody |
+
+Another time or rule also sets the answers back to unanswered, because they
+were about the old one. Anything else keeps the answers Proton has rather than
+the ones the client sends, which may be older.
+
+Nobody is mailed about a meeting that is over, nor when it is deleted from one
+calendar and still in another: that is how a client moves it.
 
 Sending happens after the write lands, and a failure is reported rather than
 returned: the event is saved by then, and telling a client its PUT failed would
@@ -700,8 +710,8 @@ have it retry and write again.
 `CARBONATE_NO_INVITATIONS=1` turns the mail off. It is a side effect a CalDAV
 client never asked for, reaching people who are not the user.
 
-Still not implemented: a cancellation when the whole event is deleted. `Delete`
-does not decrypt the events it removes, so it does not know who to tell.
+A cancellation is written in UTC and without the rule. A client defines the
+time zones an event names when it saves one, and Proton does not keep them.
 
 ### Three ways Proton rejects a write
 

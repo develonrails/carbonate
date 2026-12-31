@@ -2,6 +2,7 @@ package calendar
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/emersion/go-ical"
@@ -17,20 +18,25 @@ func sameTimes(a, b *ical.Event) bool {
 
 // timesOf returns the moments a property names, in order and once each, so
 // that neither the time zone it is written in nor its layout matters.
-func timesOf(event *ical.Event, name string) []int64 {
-	var out []int64
+//
+// A value that cannot be placed, such as one in a zone Go does not know, is
+// kept as it is written. Left out, a change to it would go unseen, and with
+// it the SEQUENCE Proton wants raised for new times and the word to guests.
+func timesOf(event *ical.Event, name string) []string {
+	var out []string
 
 	for _, prop := range event.Props[name] {
 		for _, value := range strings.Split(prop.Value, ",") {
 			one := prop
 			one.Value = value
 
-			when, ok := absoluteTime(&one)
-			if !ok {
+			if when, ok := absoluteTime(&one); ok {
+				out = append(out, strconv.FormatInt(when.Unix(), 10))
+
 				continue
 			}
 
-			out = append(out, when.Unix())
+			out = append(out, prop.Params.Get("TZID")+":"+strings.TrimSpace(value))
 		}
 	}
 

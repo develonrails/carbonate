@@ -159,3 +159,46 @@ END:VCALENDAR
 		t.Errorf("subject = %q", got)
 	}
 }
+
+// A guest's mail client cannot place "11:00 in Copenhagen" unless the message
+// says what time that is.
+func TestInvitationDefinesItsTimeZone(t *testing.T) {
+	const zoned = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//carbonate//test//EN
+BEGIN:VTIMEZONE
+TZID:Europe/Copenhagen
+BEGIN:STANDARD
+DTSTART:19961027T030000
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0100
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:19810329T020000
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU
+TZOFFSETFROM:+0100
+TZOFFSETTO:+0200
+END:DAYLIGHT
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:invite@carbonate.local
+DTSTAMP:20260914T180000Z
+DTSTART;TZID=Europe/Copenhagen:20260916T110000
+SUMMARY:Standup
+ATTENDEE:mailto:guest@proton.me
+END:VEVENT
+END:VCALENDAR
+`
+
+	body, err := itip(parse(t, zoned), methodRequest, "me@example.com", zonesOf(zoned)...)
+	if err != nil {
+		t.Fatalf("itip: %v", err)
+	}
+
+	for _, want := range []string{"BEGIN:VTIMEZONE", "TZID:Europe/Copenhagen", "TZOFFSETTO:+0200", "DTSTART;TZID=Europe/Copenhagen:20260916T110000"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the invitation lacks %s:\n%s", want, body)
+		}
+	}
+}

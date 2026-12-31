@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -142,6 +143,8 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 		return "", false, err
 	}
 
+	zones := zonesOf(ics)
+
 	// A recurring event and its exceptions arrive together, sharing a UID and
 	// told apart by which occurrence each replaces (RFC 4791 §4.1). The
 	// series is written first, so that an exception never lands before the
@@ -150,7 +153,7 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 	var anyCreated bool
 
 	for _, event := range events {
-		id, wasCreated, err := putOne(ctx, conn, calendarID, event)
+		id, wasCreated, err := putOne(ctx, conn, calendarID, event, zones)
 		if err != nil {
 			return "", false, err
 		}
@@ -161,7 +164,7 @@ func Put(ctx context.Context, conn *proton.Conn, calendarID, ics string) (eventI
 	return lastID, anyCreated, nil
 }
 
-func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ical.Event) (eventID string, created bool, err error) {
+func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ical.Event, zones []*ical.Component) (eventID string, created bool, err error) {
 
 	uid := ""
 	if p := event.Props.Get("UID"); p != nil {
@@ -182,6 +185,12 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 		return "", false, err
 	}
 
+	if err := checkInvitation(event, existing, series, keys); err != nil {
+		return "", false, err
+	}
+
+	updated := updatedGuests(event, existing, keys, time.Now())
+
 	if err := normaliseSequence(event, existing, series); err != nil {
 		return "", false, err
 	}
@@ -200,6 +209,10 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 		}
 	}
 
+	if isInvitation(existing) {
+		return existing.ID, false, putReminders(ctx, conn, calendarID, existing, data.Notifications)
+	}
+
 	var entry any
 	if existing == nil {
 		entry = createEntry{Event: data}
@@ -214,7 +227,7 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 
 	// Only after the write lands. Mailing people about an event Proton then
 	// refused would be worse than not mailing them at all.
-	announce(ctx, conn, keys, event, newGuests(event, existing, keys.Email), data.RemovedAttendeeAddresses)
+	announce(ctx, conn, keys, event, zones, newGuests(event, existing, keys.Email), updated, data.RemovedAttendeeAddresses)
 
 	return id, existing == nil, nil
 }
@@ -225,16 +238,17 @@ func putOne(ctx context.Context, conn *proton.Conn, calendarID string, event *ic
 // The event is written by this point. A mail server having a bad afternoon is
 // not a reason to tell a CalDAV client that its PUT failed, when the thing it
 // asked for has already happened — it would retry, and write the event again.
-func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, invited, dropped []string) {
+func announce(ctx context.Context, conn *proton.Conn, keys *proton.CalendarKeys, event *ical.Event, zones []*ical.Component, invited, updated, dropped []string) {
 	for _, group := range []struct {
 		method    string
 		addresses []string
 	}{
 		{methodRequest, invited},
+		{methodUpdate, updated},
 		{methodCancel, dropped},
 	} {
-		if err := tellGuests(ctx, conn, keys, event, group.method, group.addresses); err != nil {
-			fmt.Fprintf(os.Stderr, "carbonate: the event was saved, but %s could not be told: %v\n", strings.Join(group.addresses, ", "), err)
+		if err := tellGuests(ctx, conn, keys, event, zones, group.method, group.addresses); err != nil {
+			fmt.Fprintf(os.Stderr, "carbonate: the event was written, but %s could not be told: %v\n", strings.Join(group.addresses, ", "), err)
 		}
 	}
 }
@@ -252,24 +266,43 @@ func Delete(ctx context.Context, conn *proton.Conn, calendarID, uid string) (boo
 		return false, err
 	}
 
-	deleted := false
+	events = slices.DeleteFunc(events, func(event rawEvent) bool { return event.UID != uid })
+
+	// Read before it is gone, and sent only once it is.
+	var off []cancellation
+	if TellsGuests() {
+		off = cancellations(events, keys, time.Now())
+	}
 
 	// Every component sharing the UID goes, exceptions included. They are one
 	// resource to a client, and an exception left behind is an occurrence of
 	// a series that no longer exists.
 	for i := range events {
-		if events[i].UID != uid {
-			continue
-		}
-
 		if _, err := sync(ctx, conn, calendarID, keys.MemberID, deleteEntry{ID: events[i].ID}, false); err != nil {
 			return false, err
 		}
-
-		deleted = true
 	}
 
-	return deleted, nil
+	if len(off) > 0 {
+		// A client moves an event by saving it in one calendar and deleting
+		// it from the other. Unless that can be ruled out, nobody is told: a
+		// cancellation for a meeting that is still on takes it out of every
+		// guest's calendar, and nothing on this side would show it.
+		moved, err := inAnotherCalendar(ctx, conn, calendarID, uid)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "carbonate: the event was deleted, but its guests are not told, since it may only have moved to another calendar: %v\n", err)
+		}
+
+		if moved || err != nil {
+			off = nil
+		}
+	}
+
+	for _, meeting := range off {
+		announce(ctx, conn, keys, meeting.event, nil, nil, nil, meeting.guests)
+	}
+
+	return len(events) > 0, nil
 }
 
 const (
@@ -401,6 +434,25 @@ func parseEvents(ics string) ([]*ical.Event, error) {
 	}
 
 	return append(series, exceptions...), nil
+}
+
+// zonesOf returns the time zones an iCalendar object defines, which Proton has
+// no use for but the guests' mail does.
+func zonesOf(ics string) []*ical.Component {
+	cal, err := ical.NewDecoder(strings.NewReader(ics)).Decode()
+	if err != nil {
+		return nil
+	}
+
+	var out []*ical.Component
+
+	for _, child := range cal.Children {
+		if child.Name == ical.CompTimezone {
+			out = append(out, child)
+		}
+	}
+
+	return out
 }
 
 // parseEvent extracts a single VEVENT, for callers that handle only one.
@@ -762,7 +814,8 @@ func recurrenceIDOf(event *ical.Event) int64 {
 }
 
 // ensureOrganizer names us as organiser when the event invites people and the
-// client did not say who is hosting.
+// client did not say who is hosting, or said it is another address of ours:
+// the invitation leaves from the calendar's own address, and answers go there.
 //
 // Proton refuses such an event outright — "Shared event has attendees but does
 // not have an organizer" — and a client that omits it would otherwise get an
@@ -773,7 +826,7 @@ func ensureOrganizer(event *ical.Event, email string) {
 		return
 	}
 
-	if p := event.Props.Get("ORGANIZER"); p != nil && strings.TrimSpace(p.Value) != "" {
+	if p := event.Props.Get("ORGANIZER"); p != nil && canonicalAddress(p.Value) == canonicalAddress(email) {
 		return
 	}
 

@@ -69,6 +69,9 @@ type rawEvent struct {
 
 	Notifications []notification
 
+	// IsOrganizer is zero for an invitation from someone else.
+	IsOrganizer int
+
 	// RecurrenceID marks an event as an exception to the series sharing its
 	// UID. go-proton-api does not decode it, and without it every occurrence
 	// of a series looks like the same event.

@@ -74,6 +74,18 @@ type Options struct {
 
 	// ServeSync answers a sync-collection report, if the protocol has one.
 	ServeSync SyncFunc
+
+	// Class is added to the DAV header, which says what is supported.
+	Class string
+
+	// Properties supplies further ones for the resource at a path.
+	Properties func(ctx context.Context, path string) []Property
+}
+
+// Property is one go-webdav does not know, and the element that answers it.
+type Property struct {
+	Name string
+	XML  string
 }
 
 // supplied are properties go-webdav does not know, which carbonate answers
@@ -92,6 +104,7 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 		}
 
 		wantCTag, wantReports, wantColor := false, false, false
+		further := ""
 
 		if r.Method == "PROPFIND" && r.Body != nil {
 			body, err := io.ReadAll(r.Body)
@@ -101,6 +114,16 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 				stripped, wantCTag = stripProp(body, "getctag")
 				stripped, wantReports = stripProp(stripped, "supported-report-set")
 				stripped, wantColor = stripProp(stripped, "calendar-color")
+
+				if opts.Properties != nil {
+					for _, property := range opts.Properties(r.Context(), r.URL.Path) {
+						var want bool
+						if stripped, want = stripProp(stripped, property.Name); want {
+							further += property.XML
+						}
+					}
+				}
+
 				stripped = fillEmptyProp(stripped)
 
 				r.Body = io.NopCloser(bytes.NewReader(stripped))
@@ -108,7 +131,7 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 			}
 		}
 
-		rec := &recorder{ResponseWriter: w, method: r.Method}
+		rec := &recorder{ResponseWriter: w, method: r.Method, class: opts.Class}
 
 		if r.Method == http.MethodPut {
 			r = r.WithContext(context.WithValue(r.Context(), replacedKey{}, &rec.replaced))
@@ -118,6 +141,10 @@ func Wrap(next http.Handler, opts Options) http.Handler {
 
 		if wantReports && opts.SupportedReports != "" {
 			rec.body = *bytes.NewBuffer(injectProp(rec.body.Bytes(), r.URL.Path, opts.SupportedReports))
+		}
+
+		if further != "" {
+			rec.body = *bytes.NewBuffer(injectProp(rec.body.Bytes(), r.URL.Path, further))
 		}
 
 		if wantCTag && opts.CTag != nil {
@@ -329,6 +356,7 @@ type recorder struct {
 	http.ResponseWriter
 
 	method   string
+	class    string
 	status   int
 	body     bytes.Buffer
 	sent     bool
@@ -340,6 +368,10 @@ func (r *recorder) WriteHeader(status int) {
 
 	if r.method == http.MethodOptions {
 		r.ResponseWriter.Header().Set("Allow", allowWithWrites(r.ResponseWriter.Header().Get("Allow")))
+
+		if r.class != "" {
+			r.ResponseWriter.Header().Set("DAV", r.ResponseWriter.Header().Get("DAV")+", "+r.class)
+		}
 	}
 }
 
