@@ -76,7 +76,7 @@ func (b *Backend) sync(ctx context.Context, token string, withData bool) (answer
 		all[objectPath(c.UID)] = c
 	}
 
-	changed, gone, ok := b.journal.since(token)
+	changed, gone, upto, ok := b.journal.since(token)
 	if !ok {
 		// The client then starts over without a token.
 		return xmlHeader + `<error xmlns="DAV:"><valid-sync-token/></error>`, http.StatusForbidden, nil
@@ -87,11 +87,23 @@ func (b *Backend) sync(ctx context.Context, token string, withData bool) (answer
 	out.WriteString(xmlHeader + `<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">`)
 
 	for _, p := range changed {
-		fmt.Fprintf(&out, `<response><href>%s</href><propstat><prop><getetag>%s</getetag>`, html.EscapeString(p), html.EscapeString(`"`+etag(all[p])+`"`))
+		c, read := all[p]
+
+		// A contact saved while the others were being read is in the journal,
+		// but what was read is an older version of it, or nothing at all. Told
+		// of that now, the client would keep it, as the token covers the save.
+		// It is told the next time instead, from a token that stops short.
+		if m := b.journal.entry(p); !read || etag(c) != m.ETag {
+			upto = min(upto, max(m.Changed-1, 0))
+
+			continue
+		}
+
+		fmt.Fprintf(&out, `<response><href>%s</href><propstat><prop><getetag>%s</getetag>`, html.EscapeString(p), html.EscapeString(`"`+etag(c)+`"`))
 
 		if withData {
 			var card strings.Builder
-			if err := vcard.NewEncoder(&card).Encode(object(all[p]).Card); err != nil {
+			if err := vcard.NewEncoder(&card).Encode(object(c).Card); err != nil {
 				return "", 0, fmt.Errorf("rendering a contact: %w", err)
 			}
 
@@ -108,7 +120,7 @@ func (b *Backend) sync(ctx context.Context, token string, withData bool) (answer
 	// Without Proton's token this one is still good to continue from.
 	change, _ := b.changeToken(ctx)
 
-	fmt.Fprintf(&out, `<sync-token>%s</sync-token></multistatus>`, html.EscapeString(b.journal.token(change)))
+	fmt.Fprintf(&out, `<sync-token>%s</sync-token></multistatus>`, html.EscapeString(b.journal.tokenAt(upto, change)))
 
 	return out.String(), http.StatusMultiStatus, nil
 }

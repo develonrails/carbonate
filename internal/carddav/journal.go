@@ -179,10 +179,10 @@ func (j *journal) raise(count int) error {
 }
 
 // since returns what changed and what went away after a token was given, in
-// order. It reports false for a token that is not one of this journal's. An
-// empty one is a client's first, which is told of all there is and of nothing
-// that is gone.
-func (j *journal) since(token string) (changed, gone []string, ok bool) {
+// order, and the count that covers them. It reports false for a token that is
+// not one of this journal's. An empty one is a client's first, which is told of
+// all there is and of nothing that is gone.
+func (j *journal) since(token string) (changed, gone []string, count int, ok bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
@@ -194,7 +194,7 @@ func (j *journal) since(token string) (changed, gone []string, ok bool) {
 
 		n, err := strconv.Atoi(count)
 		if err != nil || id != j.kept.ID || n < 0 || n > j.kept.Count {
-			return nil, nil, false
+			return nil, nil, 0, false
 		}
 
 		from = n
@@ -217,7 +217,15 @@ func (j *journal) since(token string) (changed, gone []string, ok bool) {
 	slices.Sort(changed)
 	slices.Sort(gone)
 
-	return changed, gone, true
+	return changed, gone, j.kept.Count, true
+}
+
+// entry returns what the journal holds for a contact that is there.
+func (j *journal) entry(path string) member {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	return j.kept.Members[path]
 }
 
 func (j *journal) count() int {
@@ -233,10 +241,16 @@ func (j *journal) count() int {
 // changed since, but moves when a contact does, before the journal knows. A
 // client that compares tokens, to see whether to ask at all, relies on that.
 func (j *journal) token(change string) string {
+	return j.tokenAt(j.count(), change)
+}
+
+// tokenAt is token for a client that has been told of what changed up to count,
+// and of nothing after it.
+func (j *journal) tokenAt(count int, change string) string {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
-	return tokenPrefix + j.kept.ID + ":" + strconv.Itoa(j.kept.Count) + ":" + change
+	return tokenPrefix + j.kept.ID + ":" + strconv.Itoa(count) + ":" + change
 }
 
 func (j *journal) save() error {

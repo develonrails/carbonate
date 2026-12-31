@@ -1,12 +1,15 @@
 package carddav
 
 import (
+	"context"
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +25,9 @@ type answer struct {
 	Gone    []string
 	Token   string
 	Body    string
+
+	// ETags are those of what Changed names.
+	ETags map[string]string
 }
 
 func ask(t *testing.T, b *Backend, token, props string) answer {
@@ -49,7 +55,7 @@ func ask(t *testing.T, b *Backend, token, props string) answer {
 		t.Fatalf("the answer is no XML: %v\n%s", err, w.Body)
 	}
 
-	out := answer{Status: w.Code, Token: read.Token, Body: w.Body.String()}
+	out := answer{Status: w.Code, Token: read.Token, Body: w.Body.String(), ETags: map[string]string{}}
 
 	for _, one := range read.Responses {
 		switch {
@@ -57,6 +63,7 @@ func ask(t *testing.T, b *Backend, token, props string) answer {
 			out.Gone = append(out.Gone, one.Href)
 		case len(one.Propstat) == 1 && one.Propstat[0].ETag != "":
 			out.Changed = append(out.Changed, one.Href)
+			out.ETags[one.Href] = one.Propstat[0].ETag
 		default:
 			t.Errorf("%s is neither changed nor gone:\n%s", one.Href, w.Body)
 		}
@@ -273,7 +280,7 @@ func TestAContactSavedDuringAReadIsNotGone(t *testing.T) {
 			t.Fatalf("update: %v", err)
 		}
 
-		if _, gone, _ := j.since(token); !slices.Equal(gone, step.gone) {
+		if _, gone, _, _ := j.since(token); !slices.Equal(gone, step.gone) {
 			t.Errorf("%s: gone %v, want %v", step.when, gone, step.gone)
 		}
 	}
@@ -298,4 +305,123 @@ func tokenIn(body string) string {
 	token, _, _ = strings.Cut(token, "<")
 
 	return token
+}
+
+// slowContacts holds up one read of the contacts until told, so that a test
+// can save a contact while the others are being read.
+type slowContacts struct {
+	mu       sync.Mutex
+	people   []contacts.Contact
+	modified int64
+
+	hold             bool
+	reading, release chan struct{}
+}
+
+func (s *slowContacts) Contacts(context.Context) ([]contacts.Contact, error) {
+	s.mu.Lock()
+	people, hold := slices.Clone(s.people), s.hold
+	s.hold = false
+	s.mu.Unlock()
+
+	if hold {
+		s.reading <- struct{}{}
+		<-s.release
+	}
+
+	return people, nil
+}
+
+func (s *slowContacts) Put(_ context.Context, card vcard.Card) (contacts.Contact, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.modified++
+	stored := person(card.Value(vcard.FieldUID), s.modified)
+
+	for i := range s.people {
+		if s.people[i].UID == stored.UID {
+			s.people[i] = stored
+
+			return stored, false, nil
+		}
+	}
+
+	s.people = append(s.people, stored)
+
+	return stored, true, nil
+}
+
+func (s *slowContacts) Delete(context.Context, string) (bool, error) { return false, nil }
+
+func (s *slowContacts) ChangeToken(context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	token := ""
+	for _, p := range s.people {
+		token += p.ID + ":" + strconv.FormatInt(p.Modified.Unix(), 10) + " "
+	}
+
+	return token, nil
+}
+
+// Reading the contacts takes long enough for a client to save one meanwhile.
+// The sync that was reading has what it read from before the save, or nothing.
+// Handing that out, with a token that covers the save, would leave every other
+// client without the contact as it is now.
+func TestSyncLeavesAContactSavedDuringItsReadForTheNextOne(t *testing.T) {
+	for name, uid := range map[string]string{"a new contact": "new", "a changed one": "b"} {
+		store := &slowContacts{
+			people:   []contacts.Contact{person("a", 1), person("b", 1)},
+			modified: 100,
+			reading:  make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		b := New(store)
+
+		first := ask(t, b, "", "<A:getetag/>")
+
+		// Another contact changes too, so that they are read again.
+		store.mu.Lock()
+		store.people[0], store.hold = person("a", 2), true
+		store.mu.Unlock()
+
+		type result struct {
+			etag string
+			err  error
+		}
+
+		saved := make(chan result, 1)
+
+		go func() {
+			defer close(store.release)
+
+			<-store.reading
+
+			obj, err := b.PutAddressObject(context.Background(), objectPath(uid), person(uid, 0).Card, nil)
+			if err != nil {
+				saved <- result{err: err}
+
+				return
+			}
+
+			saved <- result{etag: `"` + obj.ETag + `"`}
+		}()
+
+		during := ask(t, b, first.Token, "<A:getetag/>")
+
+		put := <-saved
+		if put.err != nil {
+			t.Fatalf("%s: PutAddressObject: %v", name, put.err)
+		}
+
+		if got, told := during.ETags[objectPath(uid)]; told && got != put.etag {
+			t.Errorf("%s: the sync during the save told of it as %s, and it is %s", name, got, put.etag)
+		}
+
+		if got := ask(t, b, during.Token, "<A:getetag/>").ETags[objectPath(uid)]; got != put.etag {
+			t.Errorf("%s: the next sync told of it as %q, want %q", name, got, put.etag)
+		}
+	}
 }
