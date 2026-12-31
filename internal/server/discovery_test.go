@@ -64,8 +64,8 @@ type noContacts struct{}
 
 func (noContacts) Contacts(context.Context) ([]contacts.Contact, error) { return nil, nil }
 
-func (noContacts) Put(context.Context, vcard.Card) (string, bool, error) {
-	return "", false, errors.New("read only")
+func (noContacts) Put(context.Context, vcard.Card) (contacts.Contact, bool, error) {
+	return contacts.Contact{}, false, errors.New("read only")
 }
 
 func (noContacts) Delete(context.Context, string) (bool, error) { return false, nil }

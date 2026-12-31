@@ -275,7 +275,7 @@ func (b *Backend) PutAddressObject(ctx context.Context, p string, card vcard.Car
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("contact has no UID"))
 	}
 
-	_, created, err := b.store.Put(ctx, card)
+	stored, created, err := b.store.Put(ctx, card)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +290,12 @@ func (b *Backend) PutAddressObject(ctx context.Context, p string, card vcard.Car
 
 	b.cache.Invalidate("contacts")
 
-	return b.GetAddressObject(ctx, p, nil)
+	// Answered from what was stored. Asking for the contact again would fetch
+	// all of them, for each one a client uploads.
+	obj := object(stored)
+	obj.Path = path.Clean(p)
+
+	return &obj, nil
 }
 
 func (b *Backend) DeleteAddressObject(ctx context.Context, p string) error {
